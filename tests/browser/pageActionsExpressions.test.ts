@@ -145,4 +145,120 @@ describe("browser automation expressions", () => {
     expect(expression).toContain("text.length > 0");
     expect(expression).toContain("textPrefix.length > 0");
   });
+
+  test("user-turn attachment expression recognizes ChatGPT file tiles without attachment test ids", () => {
+    class FakeElement {
+      readonly dataset: Record<string, string> = {};
+      parentElement: FakeElement | null;
+
+      constructor(
+        private readonly attributes: Record<string, string>,
+        readonly innerText = "",
+        private readonly children: FakeElement[] = [],
+        parentElement: FakeElement | null = null,
+      ) {
+        this.parentElement = parentElement;
+        for (const child of children) child.parentElement = this;
+      }
+
+      get textContent(): string {
+        return this.innerText;
+      }
+
+      getAttribute(name: string): string | null {
+        return this.attributes[name] ?? null;
+      }
+
+      matches(selector: string): boolean {
+        if (selector === 'textarea,input,[contenteditable="true"]') return false;
+        return false;
+      }
+
+      closest(selector: string): FakeElement | null {
+        if (
+          selector.includes('[class*="file-tile"]') &&
+          (this.getAttribute("class") ?? "").includes("file-tile")
+        ) {
+          return this;
+        }
+        return this.parentElement?.closest(selector) ?? null;
+      }
+
+      querySelector(): FakeElement | null {
+        return null;
+      }
+
+      querySelectorAll(selector: string): FakeElement[] {
+        const descendants = this.children.flatMap((child) => [
+          child,
+          ...child.querySelectorAll(selector),
+        ]);
+        return descendants.filter((child) => {
+          if (selector === "[aria-label],[title]") {
+            return Boolean(child.getAttribute("aria-label") || child.getAttribute("title"));
+          }
+          if (selector === "button,span,div,[aria-label],[title]") {
+            return true;
+          }
+          if (selector.includes('[class*="file-tile"][aria-label]')) {
+            return (
+              (child.getAttribute("class") ?? "").includes("file-tile") &&
+              Boolean(child.getAttribute("aria-label"))
+            );
+          }
+          return (
+            selector.includes('[aria-label*="file"]') &&
+            (child.getAttribute("aria-label") ?? "").toLowerCase().includes("file")
+          );
+        });
+      }
+    }
+
+    const removeControl = new FakeElement({ "aria-label": "Remove file" });
+    const stagedName =
+      "dev__scratch__oracle__.notification-review-context--3eaf5041b5163f48(1).txt";
+    const tile = new FakeElement(
+      {
+        role: "group",
+        class: "relative flex group/file-tile",
+        "aria-label": stagedName,
+      },
+      `${stagedName}\nDocument`,
+      [removeControl],
+    );
+
+    const prompt = "act as the final adversarial reviewer";
+    const userTurn = new FakeElement(
+      { "data-message-author-role": "user" },
+      `${stagedName}\nDocument\n${prompt}`,
+      [tile],
+    );
+    const document = {
+      querySelectorAll: (selector: string) =>
+        selector === CONVERSATION_TURN_CONTAINER_SELECTOR || selector === CONVERSATION_TURN_SELECTOR
+          ? [userTurn]
+          : [],
+    };
+    const expression = buildUserTurnAttachmentExpressionForTest({
+      expectedPromptPrefix: prompt,
+    });
+    const result = Function(
+      "document",
+      "HTMLElement",
+      "location",
+      `return ${expression};`,
+    )(document, FakeElement, { href: "https://chatgpt.com/c/conv-123" }) as {
+      attachmentLabels?: string[];
+      hasAttachmentUi?: boolean;
+      promptMatches?: boolean;
+    };
+
+    expect(result).toMatchObject({
+      hasAttachmentUi: true,
+      promptMatches: true,
+    });
+    expect(result.attachmentLabels).toContainEqual(
+      expect.stringContaining(stagedName.toLowerCase()),
+    );
+  });
 });

@@ -225,6 +225,58 @@ describe("runBrowserSessionExecution", () => {
     );
   });
 
+  test("prints pre-submit progress without verbose mode", async () => {
+    const log = vi.fn();
+
+    await runBrowserSessionExecution(
+      {
+        runOptions: baseRunOptions,
+        browserConfig: baseConfig,
+        cwd: "/repo",
+        log,
+      },
+      {
+        assemblePrompt: async () => ({
+          markdown: "prompt",
+          composerText: "prompt",
+          estimatedInputTokens: 42,
+          attachments: [],
+          inlineFileCount: 0,
+          tokenEstimateIncludesInlineFiles: false,
+          attachmentsPolicy: "auto",
+          attachmentMode: "inline",
+          fallback: null,
+        }),
+        executeBrowser: vi.fn(async ({ log: browserLog }) => {
+          browserLog("Prompt textarea ready (after model switch, 391,100 chars queued)");
+          browserLog("[browser] Preparing prompt submission (391,100 chars, 1 attachment)");
+          browserLog("[browser] Uploading attachment 1/1");
+          browserLog("[browser] All attachments uploaded");
+          browserLog("[browser] Filling prompt composer (8,000 chars)");
+          browserLog("low-value implementation detail");
+          return {
+            answerText: "ok",
+            answerMarkdown: "ok",
+            tookMs: 1000,
+            answerTokens: 1,
+            answerChars: 2,
+          };
+        }),
+      },
+    );
+
+    for (const milestone of [
+      "Prompt textarea ready (after model switch, 391,100 chars queued)",
+      "[browser] Preparing prompt submission (391,100 chars, 1 attachment)",
+      "[browser] Uploading attachment 1/1",
+      "[browser] All attachments uploaded",
+      "[browser] Filling prompt composer (8,000 chars)",
+    ]) {
+      expect(log).toHaveBeenCalledWith(milestone);
+    }
+    expect(log).not.toHaveBeenCalledWith("low-value implementation detail");
+  });
+
   test("warns when a large browser Pro run finishes suspiciously quickly", () => {
     const warnings = buildBrowserRunWarningsForTest({
       runOptions: { ...baseRunOptions, model: "gpt-5.5-pro" },
@@ -406,7 +458,7 @@ describe("runBrowserSessionExecution", () => {
     });
   });
 
-  test("suppresses automation noise when not verbose", async () => {
+  test("keeps pre-submit milestones while suppressing automation noise", async () => {
     const log = vi.fn();
     const noisyLogger = vi.fn();
     await runBrowserSessionExecution(
@@ -444,9 +496,7 @@ describe("runBrowserSessionExecution", () => {
     expect(log.mock.calls.some((call) => /Launching browser mode/.test(String(call[0])))).toBe(
       true,
     );
-    expect(log.mock.calls.some((call) => /Prompt textarea ready/.test(String(call[0])))).toBe(
-      false,
-    );
+    expect(log.mock.calls.some((call) => /Prompt textarea ready/.test(String(call[0])))).toBe(true);
     expect(noisyLogger).toHaveBeenCalled(); // ensure executeBrowser ran
   });
 

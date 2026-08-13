@@ -14,7 +14,7 @@ interface ChatgptDomProviderState {
   baselineTurns?: number | null;
   attachmentNames?: AttachmentReadyExpectation[];
   committedTurns?: number | null;
-  onPromptSubmitted?: () => Promise<void> | void;
+  onSubmissionAttempted?: () => Promise<void> | void;
 }
 
 function requireState(ctx: ProviderDomFlowContext): ChatgptDomProviderState {
@@ -44,7 +44,7 @@ async function submitPromptViaAdapter(ctx: ProviderDomFlowContext): Promise<void
       baselineTurns: state.baselineTurns ?? undefined,
       inputTimeoutMs: state.inputTimeoutMs ?? undefined,
       attachmentTimeoutMs: state.attachmentTimeoutMs ?? undefined,
-      onPromptSubmitted: state.onPromptSubmitted,
+      onSubmissionAttempted: state.onSubmissionAttempted,
     },
     ctx.prompt,
     state.logger,

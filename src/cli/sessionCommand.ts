@@ -13,7 +13,7 @@ import {
   type BrowserHarvestOptions,
   type BrowserLiveTailOptions,
 } from "./browserTabs.js";
-import { sessionStore } from "../sessionStore.js";
+import { sessionStore, type BrowserSessionConfig } from "../sessionStore.js";
 
 export interface StatusOptions extends OptionValues {
   hours: number;
@@ -87,6 +87,7 @@ export async function handleSessionCommand(
   sessionId: string | undefined,
   command: Command,
   deps: SessionCommandDependencies = defaultDependencies,
+  browserOverrides?: Partial<BrowserSessionConfig>,
 ): Promise<void> {
   const sessionOptions = command.opts<StatusOptions>();
   const allOptions = (command.optsWithGlobals?.() as StatusOptions | undefined) ?? sessionOptions;
@@ -214,6 +215,7 @@ export async function handleSessionCommand(
     renderMarkdown,
     renderPrompt: !sessionOptions.hidePrompt,
     model: sessionOptions.model,
+    browserOverrides,
   });
 }
 

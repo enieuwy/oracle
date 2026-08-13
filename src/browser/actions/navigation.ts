@@ -610,11 +610,12 @@ export async function ensurePromptReady(
   Runtime: ChromeClient["Runtime"],
   timeoutMs: number,
   logger: BrowserLogger,
+  options: { allowLoginWait?: boolean } = {},
 ) {
   const ready = await waitForPrompt(Runtime, timeoutMs);
   if (!ready) {
     const authUrl = await currentUrl(Runtime);
-    if (authUrl && isAuthLoginUrl(authUrl)) {
+    if (authUrl && isAuthLoginUrl(authUrl) && options.allowLoginWait !== false) {
       // Learned: auth.openai.com/login can appear after cookies are copied; allow manual login window.
       logger("Auth login page detected; waiting for manual login to complete...");
       const extended = Math.min(Math.max(timeoutMs, 60_000), 20 * 60_000);

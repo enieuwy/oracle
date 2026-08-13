@@ -196,6 +196,25 @@ export async function hasOtherActiveBrowserTabLeases(
     return active.some((lease) => lease.id !== leaseId);
   });
 }
+export async function countActiveBrowserTabLeases(
+  profileDir: string,
+  options: { excludeLeaseId?: string; staleMs?: number; now?: () => number } = {},
+): Promise<number> {
+  const now = options.now ?? Date.now;
+  const staleMs = Math.max(60_000, options.staleMs ?? DEFAULT_STALE_MS);
+  return withRegistryLock(profileDir, async () => {
+    const registry = await readRegistry(profileDir);
+    const active = pruneStaleLeases(registry.leases, {
+      nowMs: now(),
+      staleMs,
+      isProcessAlive,
+    });
+    if (active.length !== registry.leases.length) {
+      await writeRegistry(profileDir, { version: 1, leases: active });
+    }
+    return active.filter((lease) => lease.id !== options.excludeLeaseId).length;
+  });
+}
 
 async function withRegistryLock<T>(profileDir: string, callback: () => Promise<T>): Promise<T> {
   const lockDir = path.join(profileDir, REGISTRY_LOCK_DIRNAME);

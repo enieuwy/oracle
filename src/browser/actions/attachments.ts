@@ -1,10 +1,12 @@
 import path from "node:path";
+
 import type { ChromeClient, BrowserAttachment, BrowserLogger } from "../types.js";
 import { INPUT_SELECTORS, SEND_BUTTON_SELECTORS, UPLOAD_STATUS_SELECTORS } from "../constants.js";
 import { buildConversationTurnListExpression } from "../conversationTurns.js";
 import { delay } from "../utils.js";
 import { logDomFailure } from "../domDebug.js";
 import { transferAttachmentViaDataTransfer } from "./attachmentDataTransfer.js";
+import { BrowserAutomationError } from "../../oracle/errors.js";
 
 export async function uploadAttachmentFile(
   deps: {
@@ -14,7 +16,12 @@ export async function uploadAttachmentFile(
   },
   attachment: BrowserAttachment,
   logger: BrowserLogger,
-  options?: { expectedCount?: number },
+  options?: {
+    expectedCount?: number;
+    attachmentIndex?: number;
+    totalCount?: number;
+    totalBytes?: number;
+  },
 ): Promise<boolean> {
   const { runtime, dom, input } = deps;
   if (!dom) {
@@ -24,6 +31,46 @@ export async function uploadAttachmentFile(
     typeof options?.expectedCount === "number" && Number.isFinite(options.expectedCount)
       ? Math.max(0, Math.floor(options.expectedCount))
       : 0;
+  const attachmentIndex =
+    typeof options?.attachmentIndex === "number" && Number.isFinite(options.attachmentIndex)
+      ? Math.max(1, Math.floor(options.attachmentIndex))
+      : Math.max(1, expectedCount || 1);
+  const attachmentTotal =
+    typeof options?.totalCount === "number" && Number.isFinite(options.totalCount)
+      ? Math.max(attachmentIndex, Math.floor(options.totalCount))
+      : Math.max(attachmentIndex, expectedCount || 1);
+  // Sizes are reported only when the caller already knows them. Calling stat()
+  // here would put real filesystem I/O in front of every upload purely to
+  // decorate a log line, and it stalled callers that drive this on fake timers.
+  const attachmentBytes =
+    typeof attachment.sizeBytes === "number" && Number.isFinite(attachment.sizeBytes)
+      ? Math.max(0, Math.floor(attachment.sizeBytes))
+      : null;
+  const totalBytes =
+    typeof options?.totalBytes === "number" && Number.isFinite(options.totalBytes)
+      ? Math.max(0, Math.floor(options.totalBytes))
+      : attachmentBytes;
+  if (attachmentIndex === 1) {
+    const totalSuffix = totalBytes === null ? "" : `, ${totalBytes} B total`;
+    logger(
+      `[browser] Attachment upload started: ${attachmentTotal} file${attachmentTotal === 1 ? "" : "s"}${totalSuffix}`,
+    );
+  }
+  let injectionLogged = false;
+  const logInjection = () => {
+    if (injectionLogged) return;
+    injectionLogged = true;
+    const sizeSuffix = attachmentBytes === null ? "" : ` (${attachmentBytes} B)`;
+    logger(
+      `[browser] Attaching ${attachmentIndex}/${attachmentTotal}: ${path.basename(attachment.path)}${sizeSuffix}`,
+    );
+  };
+  let injectionFinishedLogged = false;
+  const logInjectionFinished = () => {
+    if (injectionFinishedLogged) return;
+    injectionFinishedLogged = true;
+    logger("[browser] Attachment injection finished; waiting for readiness");
+  };
 
   const readAttachmentSignals = async (name: string) => {
     const check = await runtime.evaluate({
@@ -106,7 +153,6 @@ export async function uploadAttachmentFile(
           const parentHasSend = parent && sendSelectors.some((selector) => parent.querySelector(selector));
           return parentHasSend ? parent : root;
         })();
-        const rootTextRaw = root ? (root.innerText || root.textContent || '') : '';
         const chipSelector = [
           '[data-testid*="attachment"]',
           '[data-testid*="chip"]',
@@ -259,10 +305,6 @@ export async function uploadAttachmentFile(
         if (!fileCount && globalFileNodes.length > 0) {
           fileCount = collectFileCount(globalFileNodes);
         }
-        const hasAttachmentSignal = localCandidates.length > 0 || inputCount > 0 || fileCount > 0 || uploading;
-        if (!uiMatch && rootTextRaw && hasAttachmentSignal && matchesExpected(rootTextRaw)) {
-          uiMatch = true;
-        }
 
         return {
           ui: uiMatch,
@@ -366,6 +408,70 @@ export async function uploadAttachmentFile(
 
   await delay(350);
 
+  const clickFileMenuItemTrusted = async (): Promise<boolean> => {
+    if (!input || typeof input.dispatchMouseEvent !== "function") return false;
+    const locate = await runtime
+      .evaluate({
+        expression: `(() => {
+          const normalize = (value) => String(value || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+          const candidates = Array.from(
+            document.querySelectorAll('[role="menuitem"], [role="button"], button'),
+          );
+          let best = null;
+          for (const el of candidates) {
+            if (!(el instanceof HTMLElement)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (
+              el.hasAttribute('disabled') ||
+              el.getAttribute('aria-disabled') === 'true' ||
+              el.id === 'composer-plus-btn' ||
+              (el.getAttribute('data-testid') || '').includes('composer-plus')
+            ) {
+              continue;
+            }
+            const label = normalize([
+              el.textContent,
+              el.getAttribute('aria-label'),
+              el.getAttribute('title'),
+              el.getAttribute('data-testid'),
+            ].filter(Boolean).join(' '));
+            if (!label || label.includes('log in to use')) continue;
+            let score = 0;
+            if (/add photos? (?:&|and) files?/.test(label)) score = 100;
+            else if (/upload (?:from )?(?:computer|device)/.test(label)) score = 95;
+            else if (/\\badd files?\\b/.test(label)) score = 90;
+            else if (/\\b(?:upload|attach)\\b.*\\bfiles?\\b/.test(label)) score = 80;
+            if (score === 0 || (best && best.score >= score)) continue;
+            best = {
+              score,
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+            };
+          }
+          return best ? { ok: true, x: best.x, y: best.y } : { ok: false };
+        })()`,
+        returnByValue: true,
+      })
+      .then((res) => res?.result?.value as { ok?: boolean; x?: number; y?: number } | undefined)
+      .catch(() => undefined);
+    if (!locate?.ok || typeof locate.x !== "number" || typeof locate.y !== "number") return false;
+    const x = locate.x;
+    const y = locate.y;
+    await input.dispatchMouseEvent({ type: "mouseMoved", x, y });
+    await input.dispatchMouseEvent({ type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await input.dispatchMouseEvent({ type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    return true;
+  };
+
+  // The current ChatGPT composer exposes only image inputs until its "+" menu's
+  // "Add photos & files" action is selected. Populating those image-only inputs
+  // with a document updates input.files but never starts an upload.
+  if (await clickFileMenuItemTrusted().catch(() => false)) {
+    logger("[browser] Opened ChatGPT file upload action");
+    await delay(350);
+  }
+
   const normalizeForMatch = (value: string): string =>
     String(value || "")
       .toLowerCase()
@@ -385,40 +491,11 @@ export async function uploadAttachmentFile(
   const attachmentUiTimeoutMs = 25_000;
   const attachmentUiSignalWaitMs = 5_000;
 
-  const initialSignals = await readAttachmentSignals(expectedName);
-  let inputConfirmed = false;
-
-  if (initialSignals.ui) {
-    logger(`Attachment already present: ${path.basename(attachment.path)}`);
-    return true;
-  }
-  const isExpectedSatisfied = (signals: {
-    fileCount?: number;
-    chipCount?: number;
-    ui?: boolean;
-  }): boolean => {
+  const isExpectedSatisfied = (signals: { chipCount?: number; ui?: boolean }): boolean => {
     if (expectedCount <= 0) return false;
-    const fileCount = typeof signals.fileCount === "number" ? signals.fileCount : 0;
     const chipCount = typeof signals.chipCount === "number" ? signals.chipCount : 0;
-    if (fileCount >= expectedCount) return true;
     return Boolean(signals.ui && chipCount >= expectedCount);
   };
-  const initialInputSatisfied =
-    expectedCount > 0 ? initialSignals.inputCount >= expectedCount : Boolean(initialSignals.input);
-  if (
-    expectedCount > 0 &&
-    (initialSignals.fileCount >= expectedCount || initialSignals.inputCount >= expectedCount)
-  ) {
-    const satisfiedCount = Math.max(initialSignals.fileCount, initialSignals.inputCount);
-    logger(
-      `Attachment already present: composer shows ${satisfiedCount} file${satisfiedCount === 1 ? "" : "s"}`,
-    );
-    return true;
-  }
-  if (initialInputSatisfied || initialSignals.input) {
-    logger(`Attachment already queued in file input: ${path.basename(attachment.path)}`);
-    return true;
-  }
 
   const documentNode = await dom.getDocument();
   const candidateSetup = await runtime.evaluate({
@@ -738,7 +815,7 @@ export async function uploadAttachmentFile(
         fileCountDelta,
         expectedSatisfied,
       };
-      if (signals.ui || chipDelta || uploadDelta || fileCountDelta || expectedSatisfied) {
+      if (expectedSatisfied) {
         return latest;
       }
       await delay(250);
@@ -916,155 +993,137 @@ export async function uploadAttachmentFile(
     }
     return lastInputNames;
   };
-  if (!inputConfirmed) {
-    for (let orderIndex = 0; orderIndex < candidateOrder.length; orderIndex += 1) {
-      const idx = candidateOrder[orderIndex];
-      const queuedSignals = await readAttachmentSignals(expectedName);
-      if (
-        queuedSignals.ui ||
-        isExpectedSatisfied(queuedSignals) ||
-        hasChipDelta(queuedSignals) ||
-        hasUploadDelta(queuedSignals) ||
-        hasFileCountDelta(queuedSignals)
-      ) {
-        confirmedAttachment = true;
-        break;
-      }
-      if (queuedSignals.input || hasInputDelta(queuedSignals)) {
-        inputConfirmed = true;
-        break;
-      }
-      const resultNode = await dom.querySelector({
-        nodeId: documentNode.root.nodeId,
-        selector: `input[type="file"][data-oracle-upload-idx="${idx}"]`,
-      });
-      if (!resultNode?.nodeId) {
-        continue;
-      }
-      const baselineInputSnapshot = await readInputSnapshot(idx);
+  for (let orderIndex = 0; orderIndex < candidateOrder.length; orderIndex += 1) {
+    const idx = candidateOrder[orderIndex];
+    const queuedSignals = await readAttachmentSignals(expectedName);
+    if (isExpectedSatisfied(queuedSignals)) {
+      confirmedAttachment = true;
+      break;
+    }
+    const resultNode = await dom.querySelector({
+      nodeId: documentNode.root.nodeId,
+      selector: `input[type="file"][data-oracle-upload-idx="${idx}"]`,
+    });
+    if (!resultNode?.nodeId) {
+      continue;
+    }
+    const baselineInputSnapshot = await readInputSnapshot(idx);
 
-      const gatherSignals = async (waitMs = attachmentUiSignalWaitMs) => {
-        const signalResult = await waitForAttachmentUiSignal(waitMs);
-        const postInputSnapshot = await readInputSnapshot(idx);
-        const postInputSignals = inputSignalsFor(baselineInputSnapshot, postInputSnapshot);
-        const snapshot = await runtime
-          .evaluate({ expression: composerSnapshotFor(idx), returnByValue: true })
-          .then(
-            (res) =>
-              res?.result?.value as {
-                chipCount?: number;
-                chips?: Array<Record<string, string>>;
-                inputNames?: string[];
-                composerText?: string;
-                uploading?: boolean;
-              },
-          )
-          .catch(() => undefined);
-        if (snapshot) {
-          finalSnapshot = {
-            chipCount: Number(snapshot.chipCount ?? 0),
-            chips: Array.isArray(snapshot.chips) ? snapshot.chips : [],
-            inputNames: Array.isArray(snapshot.inputNames) ? snapshot.inputNames : [],
-            composerText: typeof snapshot.composerText === "string" ? snapshot.composerText : "",
-            uploading: Boolean(snapshot.uploading),
-          };
-        }
-        lastInputNames = postInputSnapshot.names;
-        lastInputValue = postInputSnapshot.value;
-        return { signalResult, postInputSignals };
-      };
+    const gatherSignals = async (waitMs = attachmentUiSignalWaitMs) => {
+      const signalResult = await waitForAttachmentUiSignal(waitMs);
+      const postInputSnapshot = await readInputSnapshot(idx);
+      const postInputSignals = inputSignalsFor(baselineInputSnapshot, postInputSnapshot);
+      const snapshot = await runtime
+        .evaluate({ expression: composerSnapshotFor(idx), returnByValue: true })
+        .then(
+          (res) =>
+            res?.result?.value as {
+              chipCount?: number;
+              chips?: Array<Record<string, string>>;
+              inputNames?: string[];
+              composerText?: string;
+              uploading?: boolean;
+            },
+        )
+        .catch(() => undefined);
+      if (snapshot) {
+        finalSnapshot = {
+          chipCount: Number(snapshot.chipCount ?? 0),
+          chips: Array.isArray(snapshot.chips) ? snapshot.chips : [],
+          inputNames: Array.isArray(snapshot.inputNames) ? snapshot.inputNames : [],
+          composerText: typeof snapshot.composerText === "string" ? snapshot.composerText : "",
+          uploading: Boolean(snapshot.uploading),
+        };
+      }
+      lastInputNames = postInputSnapshot.names;
+      lastInputValue = postInputSnapshot.value;
+      return { signalResult, postInputSignals };
+    };
 
-      const evaluateSignals = async (
-        signalResult: Awaited<ReturnType<typeof waitForAttachmentUiSignal>>,
-        postInputSignals: ReturnType<typeof inputSignalsFor>,
-        immediateInputMatch: boolean,
-      ) => {
-        const expectedSatisfied =
-          Boolean(signalResult?.expectedSatisfied) ||
-          (signalResult?.signals ? isExpectedSatisfied(signalResult.signals) : false);
-        const inputNameCandidates = resolveInputNameCandidates();
-        const inputHasFile =
-          inputNameCandidates.some((name) => matchesExpectedName(name)) ||
-          (lastInputValue && matchesExpectedName(lastInputValue));
-        const inputEvidence =
-          immediateInputMatch ||
-          postInputSignals.touched ||
-          Boolean(signalResult?.signals?.input) ||
-          Boolean(signalResult?.inputDelta) ||
-          inputHasFile;
-        const uiDirect = Boolean(signalResult?.signals?.ui) || expectedSatisfied;
-        const uiDelta =
-          Boolean(signalResult?.chipDelta) ||
-          Boolean(signalResult?.uploadDelta) ||
-          Boolean(signalResult?.fileCountDelta);
-        if (uiDirect || (uiDelta && inputEvidence)) {
-          return { status: "ui" as const };
-        }
-        const postSignals = await readAttachmentSignals(expectedName);
-        if (
-          postSignals.ui ||
-          isExpectedSatisfied(postSignals) ||
-          ((hasChipDelta(postSignals) ||
-            hasUploadDelta(postSignals) ||
-            hasFileCountDelta(postSignals)) &&
-            inputEvidence)
-        ) {
-          return { status: "ui" as const };
-        }
-        const inputSignal =
-          immediateInputMatch ||
-          postInputSignals.touched ||
-          Boolean(signalResult?.signals?.input) ||
-          Boolean(signalResult?.inputDelta) ||
-          inputHasFile ||
-          postSignals.input ||
-          hasInputDelta(postSignals);
-        if (inputSignal) {
-          return { status: "input" as const };
-        }
-        return { status: "none" as const };
-      };
+    const evaluateSignals = async (
+      signalResult: Awaited<ReturnType<typeof waitForAttachmentUiSignal>>,
+      postInputSignals: ReturnType<typeof inputSignalsFor>,
+      immediateInputMatch: boolean,
+    ) => {
+      const expectedSatisfied =
+        Boolean(signalResult?.expectedSatisfied) ||
+        (signalResult?.signals ? isExpectedSatisfied(signalResult.signals) : false);
+      const inputNameCandidates = resolveInputNameCandidates();
+      const inputHasFile =
+        inputNameCandidates.some((name) => matchesExpectedName(name)) ||
+        (lastInputValue && matchesExpectedName(lastInputValue));
+      const uiDirect = expectedSatisfied;
+      if (uiDirect) {
+        return { status: "ui" as const };
+      }
+      const postSignals = await readAttachmentSignals(expectedName);
+      if (isExpectedSatisfied(postSignals)) {
+        return { status: "ui" as const };
+      }
+      const inputSignal =
+        immediateInputMatch ||
+        postInputSignals.touched ||
+        Boolean(signalResult?.signals?.input) ||
+        Boolean(signalResult?.inputDelta) ||
+        inputHasFile ||
+        postSignals.input ||
+        hasInputDelta(postSignals);
+      if (inputSignal) {
+        return { status: "input" as const };
+      }
+      return { status: "none" as const };
+    };
 
-      const runInputAttempt = async (mode: "set" | "transfer") => {
-        let immediateInputSnapshot = await readInputSnapshot(idx);
-        let hasExpectedFile = snapshotMatchesExpected(immediateInputSnapshot);
-        if (!hasExpectedFile) {
-          if (mode === "set") {
-            await dom.setFileInputFiles({ nodeId: resultNode.nodeId, files: [attachment.path] });
-          } else {
-            const selector = `input[type="file"][data-oracle-upload-idx="${idx}"]`;
-            try {
-              await transferAttachmentViaDataTransfer(runtime, attachment, selector);
-            } catch (error) {
-              logger(
-                `Attachment data transfer failed: ${(error as Error)?.message ?? String(error)}`,
-              );
-            }
+    const runInputAttempt = async (mode: "set" | "transfer") => {
+      let immediateInputSnapshot = await readInputSnapshot(idx);
+      let hasExpectedFile = snapshotMatchesExpected(immediateInputSnapshot);
+      if (!hasExpectedFile) {
+        if (mode === "set") {
+          logInjection();
+          await dom.setFileInputFiles({ nodeId: resultNode.nodeId, files: [attachment.path] });
+        } else {
+          const selector = `input[type="file"][data-oracle-upload-idx="${idx}"]`;
+          try {
+            await transferAttachmentViaDataTransfer(
+              runtime,
+              attachment,
+              selector,
+              injectionLogged
+                ? undefined
+                : {
+                    logger,
+                    attachmentIndex,
+                    totalCount: attachmentTotal,
+                  },
+            );
+            injectionLogged = true;
+          } catch (error) {
+            logger(
+              `Attachment data transfer failed: ${(error as Error)?.message ?? String(error)}`,
+            );
           }
-          immediateInputSnapshot = await readInputSnapshot(idx);
-          hasExpectedFile = snapshotMatchesExpected(immediateInputSnapshot);
         }
-        const immediateSignals = inputSignalsFor(baselineInputSnapshot, immediateInputSnapshot);
-        lastInputNames = immediateInputSnapshot.names;
-        lastInputValue = immediateInputSnapshot.value;
-        const immediateInputMatch = immediateSignals.touched || hasExpectedFile;
-        if (immediateInputMatch) {
-          inputConfirmed = true;
-        }
+        immediateInputSnapshot = await readInputSnapshot(idx);
+        hasExpectedFile = snapshotMatchesExpected(immediateInputSnapshot);
+      }
+      const immediateSignals = inputSignalsFor(baselineInputSnapshot, immediateInputSnapshot);
+      lastInputNames = immediateInputSnapshot.names;
+      lastInputValue = immediateInputSnapshot.value;
+      const immediateInputMatch = immediateSignals.touched || hasExpectedFile;
 
-        const signalState = await gatherSignals();
-        const evaluation = await evaluateSignals(
-          signalState.signalResult,
-          signalState.postInputSignals,
-          immediateInputMatch,
-        );
-        return { evaluation, signalState, immediateInputMatch };
-      };
+      const signalState = await gatherSignals();
+      const evaluation = await evaluateSignals(
+        signalState.signalResult,
+        signalState.postInputSignals,
+        immediateInputMatch,
+      );
+      return { evaluation, signalState, immediateInputMatch };
+    };
 
-      const dispatchInputEvents = async () => {
-        await runtime
-          .evaluate({
-            expression: `(() => {
+    const dispatchInputEvents = async () => {
+      await runtime
+        .evaluate({
+          expression: `(() => {
               const input = document.querySelector('input[type="file"][data-oracle-upload-idx="${idx}"]');
               if (!(input instanceof HTMLInputElement)) return false;
               try {
@@ -1075,85 +1134,54 @@ export async function uploadAttachmentFile(
                 return false;
               }
             })()`,
-            returnByValue: true,
-          })
-          .catch(() => undefined);
-      };
+          returnByValue: true,
+        })
+        .catch(() => undefined);
+    };
 
-      let result = await runInputAttempt("set");
-      if (result.evaluation.status === "ui") {
+    let result = await runInputAttempt("set");
+    if (result.evaluation.status === "ui") {
+      confirmedAttachment = true;
+      break;
+    }
+    if (result.evaluation.status === "input") {
+      await dispatchInputEvents();
+      await delay(150);
+      const forcedState = await gatherSignals(1_500);
+      const forcedEvaluation = await evaluateSignals(
+        forcedState.signalResult,
+        forcedState.postInputSignals,
+        result.immediateInputMatch,
+      );
+      if (forcedEvaluation.status === "ui") {
         confirmedAttachment = true;
         break;
       }
-      if (result.evaluation.status === "input") {
-        await dispatchInputEvents();
-        await delay(150);
-        const forcedState = await gatherSignals(1_500);
-        const forcedEvaluation = await evaluateSignals(
-          forcedState.signalResult,
-          forcedState.postInputSignals,
-          result.immediateInputMatch,
-        );
-        if (forcedEvaluation.status === "ui") {
-          confirmedAttachment = true;
-          break;
-        }
-        if (forcedEvaluation.status === "input") {
-          logger("Attachment input set; proceeding without UI confirmation.");
-          inputConfirmed = true;
-          break;
-        }
-        logger("Attachment input set; retrying with data transfer to trigger ChatGPT upload.");
-        await dom
-          .setFileInputFiles({ nodeId: resultNode.nodeId, files: [] })
-          .catch(() => undefined);
-        await delay(150);
-        result = await runInputAttempt("transfer");
-        if (result.evaluation.status === "ui") {
-          confirmedAttachment = true;
-          break;
-        }
-        if (result.evaluation.status === "input") {
-          logger("Attachment input set; proceeding without UI confirmation.");
-          inputConfirmed = true;
-          break;
-        }
-      }
-
-      const lateSignals = await readAttachmentSignals(expectedName);
-      if (
-        lateSignals.ui ||
-        isExpectedSatisfied(lateSignals) ||
-        hasChipDelta(lateSignals) ||
-        hasUploadDelta(lateSignals) ||
-        hasFileCountDelta(lateSignals)
-      ) {
-        confirmedAttachment = true;
-        break;
-      }
-      if (lateSignals.input || hasInputDelta(lateSignals)) {
-        logger("Attachment input set; proceeding without UI confirmation.");
-        inputConfirmed = true;
-        break;
-      }
-
-      logger("Attachment not acknowledged after file input set; retrying with data transfer.");
+      logger("Attachment input set; retrying with data transfer to trigger ChatGPT upload.");
+      await dom.setFileInputFiles({ nodeId: resultNode.nodeId, files: [] }).catch(() => undefined);
+      await delay(150);
       result = await runInputAttempt("transfer");
       if (result.evaluation.status === "ui") {
         confirmedAttachment = true;
         break;
       }
-      if (result.evaluation.status === "input") {
-        logger("Attachment input set; proceeding without UI confirmation.");
-        inputConfirmed = true;
-        break;
-      }
-      if (orderIndex < candidateOrder.length - 1) {
-        await dom
-          .setFileInputFiles({ nodeId: resultNode.nodeId, files: [] })
-          .catch(() => undefined);
-        await delay(150);
-      }
+    }
+
+    const lateSignals = await readAttachmentSignals(expectedName);
+    if (isExpectedSatisfied(lateSignals)) {
+      confirmedAttachment = true;
+      break;
+    }
+
+    logger("Attachment not acknowledged after file input set; retrying with data transfer.");
+    result = await runInputAttempt("transfer");
+    if (result.evaluation.status === "ui") {
+      confirmedAttachment = true;
+      break;
+    }
+    if (orderIndex < candidateOrder.length - 1) {
+      await dom.setFileInputFiles({ nodeId: resultNode.nodeId, files: [] }).catch(() => undefined);
+      await delay(150);
     }
   }
   if (confirmedAttachment) {
@@ -1161,6 +1189,7 @@ export async function uploadAttachmentFile(
     const inputHasFile =
       inputNameCandidates.some((name) => matchesExpectedName(name)) ||
       (lastInputValue && matchesExpectedName(lastInputValue));
+    logInjectionFinished();
     await waitForAttachmentVisible(runtime, expectedName, attachmentUiTimeoutMs, logger);
     logger(
       inputHasFile
@@ -1175,6 +1204,7 @@ export async function uploadAttachmentFile(
     inputNameCandidates.some((name) => matchesExpectedName(name)) ||
     (lastInputValue && matchesExpectedName(lastInputValue));
   if (await waitForAttachmentAnchored(runtime, expectedName, attachmentUiTimeoutMs)) {
+    logInjectionFinished();
     await waitForAttachmentVisible(runtime, expectedName, attachmentUiTimeoutMs, logger);
     logger(
       inputHasFile
@@ -1184,11 +1214,15 @@ export async function uploadAttachmentFile(
     return true;
   }
 
-  if (inputConfirmed || inputHasFile) {
-    logger(
-      "Attachment input accepted the file but UI did not acknowledge it; continuing with input confirmation only.",
+  if (inputHasFile) {
+    // CDP can populate input.files even when ChatGPT's React handler rejects
+    // the change or the upload fails. Sending on that evidence turns a bounded
+    // context review into a successful-looking answer over an unknown subset of
+    // its files, so this is a safe pre-submission refusal, never a soft success.
+    throw new BrowserAutomationError(
+      "Attachment input accepted the file but ChatGPT did not acknowledge the upload.",
+      { stage: "upload-attachment", code: "attachment-unconfirmed", expectedName },
     );
-    return true;
   }
 
   await logDomFailure(runtime, logger, "file-upload-missing");
@@ -1329,19 +1363,14 @@ export async function waitForAttachmentCompletion(
   expectedNames: string[] = [],
   logger?: BrowserLogger,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + Math.max(0, timeoutMs);
   const expectedNormalized = expectedNames.map((name) => name.toLowerCase());
-  const expectedInputBasenames = expectedNormalized
-    .map((name) => name.split("/").pop()?.split("\\").pop() ?? name)
-    .map((name) => name.toLowerCase().replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-  const expectedInputSignature = expectedInputBasenames.slice().sort().join("\0");
-  let inputMatchSince: number | null = null;
-  let inputOnlyReadySince: number | null = null;
-  let inputOnlySignature = "";
-  let sawInputMatch = false;
   let attachmentMatchSince: number | null = null;
-  let lastVerboseLog = 0;
+  let lastHeartbeatAt = startedAt;
+  logger?.(
+    `[browser] Waiting for attachment readiness: expected=${expectedNormalized.length} file${expectedNormalized.length === 1 ? "" : "s"}`,
+  );
   const expression = `(() => {
     const sendSelectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
     const promptSelectors = ${JSON.stringify(INPUT_SELECTORS)};
@@ -1432,23 +1461,26 @@ export async function waitForAttachmentCompletion(
       'button[aria-label*="Remove"]',
     ];
     const attachedNames = [];
+    const attachedNodes = new Set();
     for (const selector of attachmentChipSelectors) {
       for (const node of Array.from(composerScope.querySelectorAll(selector))) {
         if (!node) continue;
-        const text = node.textContent ?? '';
-        const aria = node.getAttribute?.('aria-label') ?? '';
-        const title = node.getAttribute?.('title') ?? '';
-        const parentText = node.parentElement?.parentElement?.innerText ?? '';
-        for (const value of [text, aria, title, parentText]) {
-          const normalized = value?.toLowerCase?.();
-          if (normalized) attachedNames.push(normalized);
-        }
+        const canonical =
+          node.closest?.('[data-testid*="chip"],[data-testid*="attachment"],[data-testid*="upload"],[data-testid*="file"],[aria-label*="Remove"]') ??
+          node;
+        if (attachedNodes.has(canonical)) continue;
+        attachedNodes.add(canonical);
+        const text = canonical.textContent ?? '';
+        const aria = canonical.getAttribute?.('aria-label') ?? '';
+        const title = canonical.getAttribute?.('title') ?? '';
+        const parentText = canonical.parentElement?.innerText ?? '';
+        const ancestorText = canonical.parentElement?.parentElement?.innerText ?? '';
+        const labels = [text, aria, title, parentText, ancestorText]
+          .map((value) => value?.toLowerCase?.() ?? '')
+          .filter(Boolean);
+        attachedNames.push(...labels);
       }
     }
-    const cardTexts = Array.from(composerScope.querySelectorAll('[aria-label*="Remove"]')).map((btn) =>
-      btn?.parentElement?.parentElement?.innerText?.toLowerCase?.() ?? '',
-    );
-    attachedNames.push(...cardTexts.filter(Boolean));
 
     const inputNames = [];
     const inputScope = composerScope ? Array.from(composerScope.querySelectorAll('input[type="file"]')) : [];
@@ -1562,65 +1594,40 @@ export async function waitForAttachmentCompletion(
           fileCount?: number;
         }
       | undefined;
-    if (!value && logger?.verbose) {
-      const exception = (
-        response as { exceptionDetails?: { text?: string; exception?: { description?: string } } }
-      )?.exceptionDetails;
-      if (exception) {
-        const details = [exception.text, exception.exception?.description]
-          .filter((part) => Boolean(part))
-          .join(" - ");
-        logger(`Attachment wait eval failed: ${details || "unknown error"}`);
-      }
+    const now = Date.now();
+    if (now - lastHeartbeatAt >= 15_000) {
+      const attachedCount = value
+        ? Math.max(
+            typeof value.fileCount === "number" ? value.fileCount : 0,
+            Array.isArray(value.attachedNames) ? new Set(value.attachedNames).size : 0,
+            Array.isArray(value.inputNames) ? value.inputNames.length : 0,
+          )
+        : 0;
+      logger?.(
+        `[browser] Waiting for attachment readiness - ${Math.floor((now - startedAt) / 1000)}s elapsed; attached=${attachedCount}; expected=${expectedNormalized.length}`,
+      );
+      lastHeartbeatAt = now;
     }
     if (value) {
-      if (logger?.verbose) {
-        const now = Date.now();
-        if (now - lastVerboseLog > 3000) {
-          lastVerboseLog = now;
-          logger(
-            `Attachment wait state: ${JSON.stringify({
-              state: value.state,
-              uploading: value.uploading,
-              filesAttached: value.filesAttached,
-              attachedNames: (value.attachedNames ?? []).slice(0, 3),
-              inputNames: (value.inputNames ?? []).slice(0, 3),
-              fileCount: value.fileCount ?? 0,
-            })}`,
-          );
-        }
-      }
       const attachedNames = (value.attachedNames ?? [])
         .map((name) => name.toLowerCase().replace(/\s+/g, " ").trim())
         .filter(Boolean);
-      const inputNames = (value.inputNames ?? [])
-        .map((name) => name.toLowerCase().replace(/\s+/g, " ").trim())
-        .filter(Boolean);
-      const fileCount = typeof value.fileCount === "number" ? value.fileCount : 0;
-      const fileCountSatisfied =
-        expectedNormalized.length > 0 && fileCount >= expectedNormalized.length;
-      const matchesExpected = (expected: string): boolean => {
+      const matchesExpected = (expected: string, used: Set<number>): boolean => {
         const baseName = expected.split("/").pop()?.split("\\").pop() ?? expected;
         const normalizedExpected = baseName.toLowerCase().replace(/\s+/g, " ").trim();
         const expectedNoExt = normalizedExpected.replace(/\.[a-z0-9]{1,10}$/i, "");
-        return attachedNames.some((raw) => {
+        const index = attachedNames.findIndex((raw, candidateIndex) => {
+          if (used.has(candidateIndex)) return false;
           if (raw.includes(normalizedExpected)) return true;
-          if (expectedNoExt.length >= 6 && raw.includes(expectedNoExt)) return true;
-          if (raw.includes("…") || raw.includes("...")) {
-            const marker = raw.includes("…") ? "…" : "...";
-            const [prefixRaw, suffixRaw] = raw.split(marker);
-            const prefix = prefixRaw.trim();
-            const suffix = suffixRaw.trim();
-            const target = expectedNoExt.length >= 6 ? expectedNoExt : normalizedExpected;
-            const matchesPrefix = !prefix || target.includes(prefix);
-            const matchesSuffix = !suffix || target.includes(suffix);
-            return matchesPrefix && matchesSuffix;
-          }
-          return false;
+          return expectedNoExt.length >= 6 && raw.includes(expectedNoExt);
         });
+        if (index < 0) return false;
+        used.add(index);
+        return true;
       };
-      const missing = expectedNormalized.filter((expected) => !matchesExpected(expected));
-      if (missing.length === 0 || fileCountSatisfied) {
+      const used = new Set<number>();
+      const missing = expectedNormalized.filter((expected) => !matchesExpected(expected, used));
+      if (missing.length === 0) {
         const stableThresholdMs = value.uploading ? 3000 : 1500;
         if (attachmentMatchSince === null) {
           attachmentMatchSince = Date.now();
@@ -1629,82 +1636,71 @@ export async function waitForAttachmentCompletion(
         if (stable && value.state === "ready") {
           return;
         }
-        // Don't treat disabled button as complete - wait for it to become 'ready'.
-        // The spinner detection is unreliable, so a disabled button likely means upload is in progress.
-        if (value.state === "missing" && (value.filesAttached || fileCountSatisfied)) {
-          return;
-        }
-        // If files are attached but button isn't ready yet, give it more time but don't fail immediately.
-        if (value.filesAttached || fileCountSatisfied) {
-          await delay(500);
-          continue;
-        }
       } else {
         attachmentMatchSince = null;
-      }
-
-      const inputOnlySignatureNow = inputNames.slice().sort().join("\0");
-      const inputOnlyNamesSatisfied =
-        expectedInputBasenames.length > 0 && inputOnlySignatureNow === expectedInputSignature;
-      const inputOnlyReady =
-        inputOnlyNamesSatisfied &&
-        value.state === "ready" &&
-        value.uploading === false &&
-        !value.filesAttached &&
-        fileCount === 0;
-      if (inputOnlyReady) {
-        if (inputOnlyReadySince === null || inputOnlySignature !== inputOnlySignatureNow) {
-          inputOnlyReadySince = Date.now();
-          inputOnlySignature = inputOnlySignatureNow;
-        }
-        if (Date.now() - inputOnlyReadySince > 1500) {
-          return;
-        }
-      } else {
-        inputOnlyReadySince = null;
-        inputOnlySignature = "";
-      }
-
-      // Fallback: if the file input has the expected names, allow progress once that condition is stable.
-      // Some ChatGPT surfaces only render the filename after sending the message.
-      const inputMissing = expectedNormalized.filter((expected) => {
-        const baseName = expected.split("/").pop()?.split("\\").pop() ?? expected;
-        const normalizedExpected = baseName.toLowerCase().replace(/\s+/g, " ").trim();
-        const expectedNoExt = normalizedExpected.replace(/\.[a-z0-9]{1,10}$/i, "");
-        return !inputNames.some(
-          (raw) =>
-            raw.includes(normalizedExpected) ||
-            (expectedNoExt.length >= 6 && raw.includes(expectedNoExt)),
-        );
-      });
-      // Don't include 'disabled' - a disabled button likely means upload is still in progress.
-      const inputStateOk = value.state === "ready" || value.state === "missing";
-      const inputSeenNow = inputMissing.length === 0 || fileCountSatisfied;
-      const inputEvidenceOk = Boolean(value.filesAttached) || fileCountSatisfied;
-      const stableThresholdMs = value.uploading ? 3000 : 1500;
-      if (inputSeenNow && inputStateOk && inputEvidenceOk) {
-        if (inputMatchSince === null) {
-          inputMatchSince = Date.now();
-        }
-        sawInputMatch = true;
-      }
-      if (
-        inputMatchSince !== null &&
-        inputStateOk &&
-        inputEvidenceOk &&
-        Date.now() - inputMatchSince > stableThresholdMs
-      ) {
-        return;
-      }
-      if (!inputSeenNow && !sawInputMatch) {
-        inputMatchSince = null;
       }
     }
     await delay(250);
   }
-  logger?.("Attachment upload timed out while waiting for ChatGPT composer to become ready.");
+  logger?.("[browser] Attachment readiness timed out before the composer became ready.");
   await logDomFailure(Runtime, logger ?? (() => {}), "file-upload-timeout");
   throw new Error("Attachments did not finish uploading before timeout.");
+}
+
+function attachmentLabelMatchesExpected(expectedName: string, label: string): boolean {
+  const expectedPath = String(expectedName || "").replace(/\\/g, "/");
+  const expectedBase = path
+    .basename(expectedPath)
+    .toLowerCase()
+    .replace(/…/g, "...")
+    .replace(/\s+/g, "")
+    .trim();
+  const normalizedLabel = String(label || "")
+    .toLowerCase()
+    .replace(/…/g, "...")
+    .replace(/\s+/g, "")
+    .trim();
+  if (!expectedBase || !normalizedLabel) return false;
+  if (normalizedLabel.includes(expectedBase)) return true;
+
+  const extension = path.extname(expectedBase);
+  const stem = extension ? expectedBase.slice(0, -extension.length) : expectedBase;
+  if (!stem) return false;
+
+  // ChatGPT can add a content hash to the flattened filename. Match the
+  // expected stem and extension as a filename, without relying on its path.
+  if (extension) {
+    const hashedFilename = new RegExp(
+      `${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[-_]{1,2}[a-z0-9]{6,64})?${extension.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+    );
+    if (hashedFilename.test(normalizedLabel)) return true;
+  }
+
+  // A long stem is distinctive evidence even when the chip has an adjacent
+  // "File"/"Document" affordance or the path has been flattened.
+  if (stem.length >= 6 && normalizedLabel.includes(stem)) return true;
+
+  // If the UI elides part of a filename, require visible filename material
+  // around the ellipsis rather than accepting an arbitrary short substring.
+  if (!normalizedLabel.includes("...")) return false;
+  const prefixLength = Math.max(3, Math.min(8, Math.ceil(stem.length / 2)));
+  const suffixLength = Math.max(3, Math.min(8, Math.floor(stem.length / 2)));
+  const prefix = stem.slice(0, prefixLength);
+  const suffix = stem.slice(-suffixLength);
+  const prefixIndex = normalizedLabel.indexOf(prefix);
+  const suffixIndex = normalizedLabel.lastIndexOf(suffix);
+  if (
+    stem.length >= 6 &&
+    prefixIndex >= 0 &&
+    suffixIndex > prefixIndex + prefix.length &&
+    normalizedLabel.slice(prefixIndex + prefix.length, suffixIndex).includes("...")
+  ) {
+    return true;
+  }
+  if (normalizedLabel.includes(`${stem}...`) || normalizedLabel.includes(`${prefix}...`)) {
+    return true;
+  }
+  return false;
 }
 
 export async function waitForUserTurnAttachments(
@@ -1722,7 +1718,7 @@ export async function waitForUserTurnAttachments(
     return true;
   }
 
-  const expectedNormalized = expectedNames.map((name) => name.toLowerCase());
+  const expectedNormalized = expectedNames.map((name) => String(name || ""));
   const minTurnIndex =
     typeof options?.minTurnIndex === "number" && Number.isFinite(options.minTurnIndex)
       ? Math.max(0, Math.floor(options.minTurnIndex))
@@ -1748,11 +1744,8 @@ export async function waitForUserTurnAttachments(
     const value = result?.value as
       | {
           ok?: boolean;
-          text?: string;
-          attrs?: string[];
-          fileCount?: number;
+          attachmentLabels?: string[];
           hasAttachmentUi?: boolean;
-          attachmentUiCount?: number;
           promptMatches?: boolean;
           turnIndex?: number;
           conversationMismatch?: boolean;
@@ -1768,24 +1761,21 @@ export async function waitForUserTurnAttachments(
     if (value.hasAttachmentUi) {
       sawAttachmentUi = true;
     }
-    const haystack = [value.text ?? "", ...(value.attrs ?? [])].join("\n");
-    const fileCount = typeof value.fileCount === "number" ? value.fileCount : 0;
-    const attachmentUiCount =
-      typeof value.attachmentUiCount === "number" ? value.attachmentUiCount : 0;
+    const attachmentLabels = Array.isArray(value.attachmentLabels)
+      ? value.attachmentLabels.filter((label) => typeof label === "string")
+      : [];
     const promptMatches = expectedPromptPrefix ? value.promptMatches !== false : true;
-    const fileCountSatisfied =
-      fileCount >= expectedNormalized.length && expectedNormalized.length > 0;
-    const attachmentUiSatisfied =
-      attachmentUiCount >= expectedNormalized.length && expectedNormalized.length > 0;
+    const used = new Set<number>();
     const missing = expectedNormalized.filter((expected) => {
-      const baseName = expected.split("/").pop()?.split("\\").pop() ?? expected;
-      const normalizedExpected = baseName.toLowerCase().replace(/\s+/g, " ").trim();
-      const expectedNoExt = normalizedExpected.replace(/\.[a-z0-9]{1,10}$/i, "");
-      if (haystack.includes(normalizedExpected)) return false;
-      if (expectedNoExt.length >= 6 && haystack.includes(expectedNoExt)) return false;
-      return true;
+      const index = attachmentLabels.findIndex((label, candidateIndex) => {
+        if (used.has(candidateIndex)) return false;
+        return attachmentLabelMatchesExpected(expected, label);
+      });
+      if (index < 0) return true;
+      used.add(index);
+      return false;
     });
-    if (promptMatches && (missing.length === 0 || fileCountSatisfied || attachmentUiSatisfied)) {
+    if (promptMatches && missing.length === 0) {
       return true;
     }
     await delay(250);
@@ -1854,12 +1844,39 @@ function buildUserTurnAttachmentExpression(options: {
       '[aria-label*="attachment"]',
       '[title*="file"]',
       '[title*="attachment"]',
+      '[class*="file-tile"][aria-label]',
     ];
-    const attachmentUiCount = lastUser.node.querySelectorAll(attachmentSelectors.join(',')).length;
+    const attachmentNodes = Array.from(
+      new Set(
+        Array.from(lastUser.node.querySelectorAll(attachmentSelectors.join(','))).map(
+          (node) =>
+            node.closest?.(
+              '[data-testid*="attachment"],[data-testid*="upload"],[data-testid*="chip"],[data-testid*="file"],[class*="file-tile"][aria-label]',
+            ) ?? node,
+      ),
+      ),
+    );
+    const attachmentLabels = attachmentNodes.flatMap((node) => {
+      const containingNodes = [node.parentElement, node.parentElement?.parentElement].filter(Boolean);
+      const candidates = [
+        node.textContent,
+        node.getAttribute?.('aria-label'),
+        node.getAttribute?.('title'),
+        ...containingNodes.flatMap((containing) => [
+          containing?.textContent,
+          containing?.getAttribute?.('aria-label'),
+          containing?.getAttribute?.('title'),
+        ]),
+      ];
+      return candidates
+        .filter((label) => typeof label === 'string' && label.trim().length > 0)
+        .map((label) => label.toLowerCase().replace(/\\s+/g, ' ').trim());
+    });
+    const attachmentUiCount = attachmentNodes.length;
     const hasAttachmentUi =
       attachmentUiCount > 0 || attrs.some((attr) => attr.includes('file') || attr.includes('attachment'));
-    const countRegex = /(?:^|\\b)(\\d+)\\s+(?:files?|attachments?)\\b/;
     const fileCountNodes = Array.from(lastUser.node.querySelectorAll('button,span,div,[aria-label],[title]'));
+    const countRegex = /(?:^|\\b)(\\d+)\\s+(?:files?|attachments?)\\b/;
     let fileCount = 0;
     for (const node of fileCountNodes) {
       if (!(node instanceof HTMLElement)) continue;
@@ -1896,6 +1913,7 @@ function buildUserTurnAttachmentExpression(options: {
       ok: true,
       text,
       attrs,
+      attachmentLabels,
       fileCount,
       hasAttachmentUi,
       attachmentUiCount,
@@ -1924,45 +1942,25 @@ export function buildUserTurnAttachmentExpressionForTest(options?: {
   });
 }
 
-export async function waitForAttachmentVisible(
-  Runtime: ChromeClient["Runtime"],
-  expectedName: string,
-  timeoutMs: number,
-  logger?: BrowserLogger,
-): Promise<void> {
-  // Attachments can take a few seconds to render in the composer (headless/remote Chrome is slower),
-  // so respect the caller-provided timeout instead of capping at 2s.
-  const deadline = Date.now() + timeoutMs;
-  const expression = `(() => {
+function buildAttachmentVisibleExpression(expectedName: string): string {
+  return `(() => {
     const expected = ${JSON.stringify(expectedName)};
     const normalized = expected.toLowerCase();
     const normalizedNoExt = normalized.replace(/\\.[a-z0-9]{1,10}$/i, '');
-    const matchesExpectedFileName = (value) => {
-      const text = String(value || '').toLowerCase();
-      if (!text) return false;
-      if (text.includes(normalized)) return true;
-      return normalizedNoExt.length >= 6 && text.includes(normalizedNoExt);
-    };
     const matchNode = (node) => {
-      if (!node) return false;
+      if (!(node instanceof HTMLElement)) return false;
       if (node.tagName === 'INPUT' && node.type === 'file') return false;
-      const text = (node.textContent || '').toLowerCase();
-      const aria = node.getAttribute?.('aria-label')?.toLowerCase?.() ?? '';
-      const title = node.getAttribute?.('title')?.toLowerCase?.() ?? '';
-      const testId = node.getAttribute?.('data-testid')?.toLowerCase?.() ?? '';
-      const alt = node.getAttribute?.('alt')?.toLowerCase?.() ?? '';
-      const candidates = [text, aria, title, testId, alt].filter(Boolean);
-      return candidates.some((value) => value.includes(normalized) || (normalizedNoExt.length >= 6 && value.includes(normalizedNoExt)));
+      const text = node.textContent || '';
+      const aria = node.getAttribute?.('aria-label') || '';
+      const title = node.getAttribute?.('title') || '';
+      return [text, aria, title].some((value) => {
+        const lower = (value || '').toLowerCase();
+        if (!lower) return false;
+        if (lower.includes(normalized)) return true;
+        if (normalizedNoExt.length >= 6 && lower.includes(normalizedNoExt)) return true;
+        return false;
+      });
     };
-
-    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-    for (const input of inputs) {
-      if (!(input instanceof HTMLInputElement)) continue;
-      const files = Array.from(input.files || []);
-      if (files.some((file) => matchesExpectedFileName(file?.name))) {
-        return { found: true, source: 'file-input' };
-      }
-    }
 
     const promptSelectors = ${JSON.stringify(INPUT_SELECTORS)};
     const sendSelectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
@@ -2022,85 +2020,31 @@ export async function waitForAttachmentVisible(
       return { found: true, source: 'attachments' };
     }
 
-    const removeButtons = Array.from(
-      (composerRoot ?? document).querySelectorAll('[aria-label*="Remove"],[aria-label*="remove"]'),
+    const removeControls = Array.from(
+      composerRoot.querySelectorAll('[aria-label*="Remove"],[aria-label*="remove"]'),
     );
-    const visibleRemove = removeButtons.some((btn) => {
-      if (!(btn instanceof HTMLElement)) return false;
-      const rect = btn.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return false;
-      const style = window.getComputedStyle(btn);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
-    });
-    if (visibleRemove) {
-      return { found: true, source: 'remove-button' };
-    }
-
-    const cardTexts = Array.from(composerRoot.querySelectorAll('[aria-label*="Remove"]')).map((btn) =>
-      btn?.parentElement?.parentElement?.innerText?.toLowerCase?.() ?? '',
-    );
-    if (cardTexts.some((text) => text.includes(normalized) || (normalizedNoExt.length >= 6 && text.includes(normalizedNoExt)))) {
+    if (removeControls.some(matchNode)) {
       return { found: true, source: 'attachment-cards' };
-    }
-
-    const countRegex = /(?:^|\\b)(\\d+)\\s+(?:files?|attachments?)\\b/;
-    const fileCountNodes = Array.from(composerRoot.querySelectorAll('button,span,div,[aria-label],[title]'));
-    let fileCount = 0;
-    for (const node of fileCountNodes) {
-      if (!(node instanceof HTMLElement)) continue;
-      if (node.matches('textarea,input,[contenteditable="true"]')) continue;
-      const dataTestId = node.getAttribute?.('data-testid') ?? '';
-      const aria = node.getAttribute?.('aria-label') ?? '';
-      const title = node.getAttribute?.('title') ?? '';
-      const tooltip =
-        node.getAttribute?.('data-tooltip') ?? node.getAttribute?.('data-tooltip-content') ?? '';
-      const text = node.textContent ?? '';
-      const parent = node.parentElement;
-      const parentText = parent?.textContent ?? '';
-      const parentAria = parent?.getAttribute?.('aria-label') ?? '';
-      const parentTitle = parent?.getAttribute?.('title') ?? '';
-      const parentTooltip =
-        parent?.getAttribute?.('data-tooltip') ?? parent?.getAttribute?.('data-tooltip-content') ?? '';
-      const parentTestId = parent?.getAttribute?.('data-testid') ?? '';
-      const candidates = [
-        text,
-        aria,
-        title,
-        tooltip,
-        dataTestId,
-        parentText,
-        parentAria,
-        parentTitle,
-        parentTooltip,
-        parentTestId,
-      ];
-      let hasFileHint = false;
-      for (const raw of candidates) {
-        if (!raw) continue;
-        const lowered = String(raw).toLowerCase();
-        if (lowered.includes('file') || lowered.includes('attachment')) {
-          hasFileHint = true;
-          break;
-        }
-      }
-      if (!hasFileHint) continue;
-      for (const raw of candidates) {
-        if (!raw) continue;
-        const match = String(raw).toLowerCase().match(countRegex);
-        if (match) {
-          const count = Number(match[1]);
-          if (Number.isFinite(count)) {
-            fileCount = Math.max(fileCount, count);
-          }
-        }
-      }
-    }
-    if (fileCount > 0) {
-      return { found: true, source: 'file-count' };
     }
 
     return { found: false };
   })()`;
+}
+
+export function buildAttachmentVisibleExpressionForTest(expectedName: string): string {
+  return buildAttachmentVisibleExpression(expectedName);
+}
+
+export async function waitForAttachmentVisible(
+  Runtime: ChromeClient["Runtime"],
+  expectedName: string,
+  timeoutMs: number,
+  logger?: BrowserLogger,
+): Promise<void> {
+  // Attachments can take a few seconds to render in the composer (headless/remote Chrome is slower),
+  // so respect the caller-provided timeout instead of capping at 2s.
+  const deadline = Date.now() + timeoutMs;
+  const expression = buildAttachmentVisibleExpression(expectedName);
   while (Date.now() < deadline) {
     const { result } = await Runtime.evaluate({ expression, returnByValue: true });
     const value = result?.value as { found?: boolean } | undefined;
@@ -2141,15 +2085,6 @@ async function waitForAttachmentAnchored(
       return false;
     };
 
-    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-    for (const input of inputs) {
-      if (!(input instanceof HTMLInputElement)) continue;
-      for (const file of Array.from(input.files || [])) {
-        if (file?.name && matchesExpected(file.name)) {
-          return { found: true, text: 'file-input' };
-        }
-      }
-    }
 
     const selectors = [
       '[data-testid*="attachment"]',
@@ -2176,77 +2111,6 @@ async function waitForAttachmentAnchored(
     );
     if (cards.some(matchesExpected)) {
       return { found: true, text: cards.find(matchesExpected) };
-    }
-    const countRegex = /(?:^|\\b)(\\d+)\\s+(?:files?|attachments?)\\b/;
-    const fileCountNodes = (() => {
-      const nodes = [];
-      const seen = new Set();
-      const add = (node) => {
-        if (!node || seen.has(node)) return;
-        seen.add(node);
-        nodes.push(node);
-      };
-      const root =
-        document.querySelector('[data-testid*="composer"]') || document.querySelector('form') || document.body;
-      const localNodes = root ? Array.from(root.querySelectorAll('button,span,div,[aria-label],[title]')) : [];
-      for (const node of localNodes) add(node);
-      for (const node of Array.from(document.querySelectorAll('button,span,div,[aria-label],[title]'))) {
-        add(node);
-      }
-      return nodes;
-    })();
-    let fileCount = 0;
-    for (const node of fileCountNodes) {
-      if (!(node instanceof HTMLElement)) continue;
-      if (node.matches('textarea,input,[contenteditable="true"]')) continue;
-      const dataTestId = node.getAttribute?.('data-testid') ?? '';
-      const aria = node.getAttribute?.('aria-label') ?? '';
-      const title = node.getAttribute?.('title') ?? '';
-      const tooltip =
-        node.getAttribute?.('data-tooltip') ?? node.getAttribute?.('data-tooltip-content') ?? '';
-      const text = node.textContent ?? '';
-      const parent = node.parentElement;
-      const parentText = parent?.textContent ?? '';
-      const parentAria = parent?.getAttribute?.('aria-label') ?? '';
-      const parentTitle = parent?.getAttribute?.('title') ?? '';
-      const parentTooltip =
-        parent?.getAttribute?.('data-tooltip') ?? parent?.getAttribute?.('data-tooltip-content') ?? '';
-      const parentTestId = parent?.getAttribute?.('data-testid') ?? '';
-      const candidates = [
-        text,
-        aria,
-        title,
-        tooltip,
-        dataTestId,
-        parentText,
-        parentAria,
-        parentTitle,
-        parentTooltip,
-        parentTestId,
-      ];
-      let hasFileHint = false;
-      for (const raw of candidates) {
-        if (!raw) continue;
-        const lowered = String(raw).toLowerCase();
-        if (lowered.includes('file') || lowered.includes('attachment')) {
-          hasFileHint = true;
-          break;
-        }
-      }
-      if (!hasFileHint) continue;
-      for (const raw of candidates) {
-        if (!raw) continue;
-        const match = String(raw).toLowerCase().match(countRegex);
-        if (match) {
-          const count = Number(match[1]);
-          if (Number.isFinite(count)) {
-            fileCount = Math.max(fileCount, count);
-          }
-        }
-      }
-    }
-    if (fileCount > 0) {
-      return { found: true, text: 'file-count' };
     }
     return { found: false };
   })()`;

@@ -1,23 +1,83 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  __test__,
   acquireManualLoginChromeForRunForTest,
   maybeReuseRunningChromeForTest,
+  terminateActiveBrowser,
 } from "../../src/browser/index.js";
 import { maybeReuseProjectSourcesChromeForTest } from "../../src/browser/projectSourcesRunner.js";
 import { resolveBrowserConfig } from "../../src/browser/config.js";
 import type { LaunchedChrome } from "chrome-launcher";
 
 const noopLogger = () => {};
+
+describe("bounded browser termination", () => {
+  test("runs fallback cleanup when chrome.kill rejects", async () => {
+    vi.useFakeTimers();
+    try {
+      const fallback = vi.fn().mockResolvedValue(undefined);
+      const terminate = __test__.createBrowserTermination(
+        {
+          kill: vi.fn().mockRejectedValue(new Error("launcher failed")),
+          pid: 1234,
+        } as unknown as LaunchedChrome,
+        "/tmp/oracle-termination-reject",
+        noopLogger,
+        fallback,
+      );
+      await terminate();
+      expect(fallback).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("times out a wedged chrome.kill before running fallback cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const fallback = vi.fn().mockResolvedValue(undefined);
+      const terminate = __test__.createBrowserTermination(
+        {
+          kill: vi.fn(() => new Promise<void>(() => {})),
+          pid: 1234,
+        } as unknown as LaunchedChrome,
+        "/tmp/oracle-termination-timeout",
+        noopLogger,
+        fallback,
+      );
+      const pending = terminate();
+      await vi.advanceTimersByTimeAsync(500);
+      await pending;
+      expect(fallback).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 const reusePaths = [
   ["browser runs", maybeReuseRunningChromeForTest],
   ["Project Sources", maybeReuseProjectSourcesChromeForTest],
 ] as const;
+
+function createTestLaunchedChrome(port: number): LaunchedChrome {
+  const chromeProcess = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+  return {
+    port,
+    pid: chromeProcess.pid ?? process.pid,
+    kill: () => {
+      chromeProcess.kill();
+    },
+    process: chromeProcess,
+    remoteDebuggingPipes: null,
+  };
+}
 
 async function writeChromeLocks(dir: string): Promise<string[]> {
   const lockFiles = [
@@ -30,6 +90,24 @@ async function writeChromeLocks(dir: string): Promise<string[]> {
     await fs.writeFile(lock, "x");
   }
   return lockFiles;
+}
+
+function spawnUncooperativeBrowser(userDataDir?: string): ChildProcess {
+  const args = ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"];
+  if (userDataDir) args.push(`--user-data-dir=${userDataDir}`);
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  return child;
+}
+
+async function waitForProcessExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  await once(child, "exit");
 }
 
 describe("maybeReuseRunningChrome", () => {
@@ -169,24 +247,14 @@ describe("maybeReuseRunningChrome", () => {
       });
       const launch = vi.fn(async () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        return {
-          port: 45678,
-          pid: process.pid,
-          kill: async () => undefined,
-          process: undefined,
-        } as unknown as LaunchedChrome;
+        return createTestLaunchedChrome(45678);
       });
       const maybeReuse = vi.fn(async (dir: string) => {
         try {
           const raw = await fs.readFile(path.join(dir, "DevToolsActivePort"), "utf8");
           const port = Number.parseInt(raw.split(/\r?\n/u)[0] ?? "", 10);
           if (Number.isFinite(port)) {
-            return {
-              port,
-              pid: process.pid,
-              kill: async () => undefined,
-              process: undefined,
-            } as unknown as LaunchedChrome;
+            return createTestLaunchedChrome(port);
           }
         } catch {
           // no reusable browser yet
@@ -210,7 +278,161 @@ describe("maybeReuseRunningChrome", () => {
       expect(results.filter((result) => result.reusedChrome === null)).toHaveLength(1);
       expect(results.filter((result) => result.reusedChrome?.port === 45678)).toHaveLength(1);
     } finally {
+      await terminateActiveBrowser();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("does not reuse an existing Chrome for non-interactive manual-login runs", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-chrome-noninteractive-"));
+    try {
+      const config = resolveBrowserConfig({
+        manualLogin: true,
+        nonInteractive: true,
+        manualLoginProfileDir: tmpDir,
+        profileLockTimeoutMs: 2_000,
+      });
+      const maybeReuse = vi.fn(async () => {
+        throw new Error("non-interactive runs must not probe reuse");
+      });
+      const launch = vi.fn(async () => createTestLaunchedChrome(45679));
+
+      const result = await acquireManualLoginChromeForRunForTest(
+        tmpDir,
+        config,
+        noopLogger,
+        "non-interactive",
+        { maybeReuse, launch },
+      );
+
+      expect(result.reusedChrome).toBeNull();
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(maybeReuse).not.toHaveBeenCalled();
+    } finally {
+      await terminateActiveBrowser();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("arms termination during manual-login acquisition before run-mode handoff", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-chrome-acquisition-"));
+    const child = spawnUncooperativeBrowser();
+    if (!child.pid) {
+      throw new Error("test browser did not expose a pid");
+    }
+    let deadlineTermination: Promise<void> | null = null;
+    try {
+      const config = resolveBrowserConfig({
+        manualLogin: true,
+        manualLoginProfileDir: tmpDir,
+      });
+      const chrome = {
+        get port() {
+          deadlineTermination ??= terminateActiveBrowser();
+          return 0;
+        },
+        pid: child.pid,
+        kill: async () => {},
+        process: child,
+        remoteDebuggingPipes: null,
+      } as unknown as LaunchedChrome;
+      await acquireManualLoginChromeForRunForTest(tmpDir, config, noopLogger, "acquisition", {
+        maybeReuse: async () => null,
+        launch: async () => {
+          await fs.writeFile(path.join(tmpDir, "chrome.pid"), `${child.pid}\n`, "utf8");
+          await fs.writeFile(path.join(tmpDir, "DevToolsActivePort"), "45680\n/devtools", "utf8");
+          await fs.writeFile(path.join(tmpDir, "oracle-automation.lock"), "stale");
+          await fs.writeFile(
+            path.join(tmpDir, "oracle-tab-leases.json"),
+            '{"version":1,"leases":[]}',
+          );
+          return chrome;
+        },
+      });
+      await deadlineTermination;
+      await waitForProcessExit(child);
+
+      expect(existsSync(path.join(tmpDir, "chrome.pid"))).toBe(false);
+      expect(existsSync(path.join(tmpDir, "Default", "DevToolsActivePort"))).toBe(false);
+      expect(existsSync(path.join(tmpDir, "DevToolsActivePort"))).toBe(false);
+      expect(existsSync(path.join(tmpDir, "oracle-automation.lock"))).toBe(false);
+      expect(existsSync(path.join(tmpDir, "oracle-tab-leases.json"))).toBe(false);
+      expect(existsSync(tmpDir)).toBe(true);
+    } finally {
+      await terminateActiveBrowser();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+  test("terminates a spawned browser when acquisition persistence rejects", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-chrome-acquisition-reject-"));
+    const child = spawnUncooperativeBrowser();
+    if (!child.pid) throw new Error("test browser did not expose a pid");
+    const kill = vi.fn().mockRejectedValue(new Error("launcher kill failed"));
+    const chrome = {
+      get port(): number {
+        throw new Error("DevTools persistence failed");
+      },
+      pid: child.pid,
+      kill,
+      process: child,
+      remoteDebuggingPipes: null,
+    } as unknown as LaunchedChrome;
+    try {
+      const config = resolveBrowserConfig({
+        manualLogin: true,
+        manualLoginProfileDir: tmpDir,
+      });
+      await fs.writeFile(path.join(tmpDir, "chrome.pid"), `${child.pid}\n`, "utf8");
+      await expect(
+        acquireManualLoginChromeForRunForTest(tmpDir, config, noopLogger, "acquisition-reject", {
+          maybeReuse: async () => null,
+          launch: async () => chrome,
+        }),
+      ).rejects.toThrow("DevTools persistence failed");
+      await waitForProcessExit(child);
+      expect(kill).toHaveBeenCalledOnce();
+    } finally {
+      await terminateActiveBrowser();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("kills the pidfile process group when the launcher handle is inert", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-chrome-pidfile-"));
+    const child = spawnUncooperativeBrowser(tmpDir);
+    if (!child.pid) {
+      throw new Error("test browser did not expose a pid");
+    }
+    try {
+      const config = resolveBrowserConfig({
+        manualLogin: true,
+        manualLoginProfileDir: tmpDir,
+      });
+      const chrome = {
+        port: 45681,
+        kill: async () => {},
+        process: undefined,
+        remoteDebuggingPipes: null,
+      } as unknown as LaunchedChrome;
+      await acquireManualLoginChromeForRunForTest(tmpDir, config, noopLogger, "pidfile", {
+        maybeReuse: async () => null,
+        launch: async () => chrome,
+      });
+      await fs.writeFile(path.join(tmpDir, "chrome.pid"), `${child.pid}\n`, "utf8");
+
+      await terminateActiveBrowser();
+      await waitForProcessExit(child);
+
+      expect(existsSync(path.join(tmpDir, "chrome.pid"))).toBe(false);
+      expect(existsSync(path.join(tmpDir, "DevToolsActivePort"))).toBe(false);
+      expect(existsSync(tmpDir)).toBe(true);
+    } finally {
+      await terminateActiveBrowser();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("terminateActiveBrowser is a safe no-op with no active browser", async () => {
+  await expect(terminateActiveBrowser()).resolves.toBeUndefined();
 });

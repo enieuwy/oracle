@@ -73,7 +73,7 @@ describe("registerTerminationHooks", () => {
     }
   });
 
-  test("clears stale DevToolsActivePort hints when preserving userDataDir", async () => {
+  test("clears stale profile state with lock cleanup when preserving userDataDir", async () => {
     const { registerTerminationHooks } = await import("../../src/browser/chromeLifecycle.js");
     const profileState = await import("../../src/browser/profileState.js");
     const cleanupMock = vi.mocked(profileState.cleanupStaleProfileState);
@@ -103,7 +103,50 @@ describe("registerTerminationHooks", () => {
     removeHooks();
 
     expect(chrome.kill).toHaveBeenCalledTimes(1);
-    expect(cleanupMock).toHaveBeenCalledWith(userDataDir, logger, { lockRemovalMode: "never" });
+    expect(cleanupMock).toHaveBeenCalledWith(userDataDir, logger, {
+      lockRemovalMode: "if_oracle_pid_dead",
+    });
+  });
+
+  test("terminateOnSignal kills an in-flight browser while preserving its profile", async () => {
+    const { registerTerminationHooks } = await import("../../src/browser/chromeLifecycle.js");
+    const profileState = await import("../../src/browser/profileState.js");
+    const cleanupMock = vi.mocked(profileState.cleanupStaleProfileState);
+    const chrome = {
+      kill: vi.fn().mockResolvedValue(undefined),
+      pid: 1234,
+      port: 9222,
+    };
+    const logger = vi.fn();
+    const emitRuntimeHint = vi.fn().mockResolvedValue(undefined);
+    const userDataDir = "/tmp/oracle-noninteractive-profile";
+    const previousExitCode = process.exitCode;
+    const removeHooks = registerTerminationHooks(
+      chrome as unknown as import("chrome-launcher").LaunchedChrome,
+      userDataDir,
+      true,
+      logger,
+      {
+        isInFlight: () => true,
+        emitRuntimeHint,
+        preserveUserDataDir: true,
+        terminateOnSignal: true,
+      },
+    );
+
+    try {
+      process.emit("SIGQUIT");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(chrome.kill).toHaveBeenCalledTimes(1);
+      expect(emitRuntimeHint).not.toHaveBeenCalled();
+      expect(cleanupMock).toHaveBeenCalledWith(userDataDir, logger, {
+        lockRemovalMode: "if_oracle_pid_dead",
+      });
+    } finally {
+      removeHooks();
+      process.exitCode = previousExitCode;
+    }
   });
 });
 

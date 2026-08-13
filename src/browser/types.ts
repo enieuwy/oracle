@@ -96,6 +96,7 @@ export interface BrowserAutomationConfig {
   inlineCookies?: CookieParam[] | null;
   inlineCookiesSource?: string | null;
   headless?: boolean;
+  nonInteractive?: boolean;
   keepBrowser?: boolean;
   hideWindow?: boolean;
   desiredModel?: string | null;
@@ -120,8 +121,22 @@ export interface BrowserAutomationConfig {
   resumeConversationUrl?: string | null;
 }
 
+export interface BrowserSessionCookie {
+  name: string;
+  domain: string;
+  expires_at: string | null;
+}
+
+export interface BrowserSessionReport {
+  authenticated: boolean;
+  checked_at: string;
+  cookies: BrowserSessionCookie[];
+}
+
 export interface BrowserRunOptions {
   prompt: string;
+  /** Run the non-submitting session authentication probe. */
+  gleanSession?: boolean;
   attachments?: BrowserAttachment[];
   /**
    * Optional secondary submission to try if the initial prompt is rejected by ChatGPT
@@ -172,6 +187,7 @@ export interface BrowserRunResult {
   downloadableFiles?: BrowserDownloadableFile[];
   savedFiles?: SavedBrowserFile[];
   archive?: BrowserArchiveResult;
+  session?: BrowserSessionReport;
   modelSelection?: BrowserModelSelectionEvidence;
   warnings?: BrowserRunWarning[];
   tookMs: number;

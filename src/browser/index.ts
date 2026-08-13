@@ -2,6 +2,7 @@ import { mkdtemp, rm, mkdir } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
 import { resolveBrowserConfig } from "./config.js";
 import { copyChromeProfile } from "./profileCopy.js";
 import type {
@@ -12,6 +13,7 @@ import type {
   BrowserAttachment,
   ResolvedBrowserConfig,
   BrowserArchiveResult,
+  BrowserSessionReport,
 } from "./types.js";
 import {
   launchChrome,
@@ -44,7 +46,7 @@ import {
   waitForUserTurnAttachments,
   readAssistantSnapshot,
 } from "./pageActions.js";
-import { INPUT_SELECTORS } from "./constants.js";
+import { CHATGPT_URL, COOKIE_URLS, DEFAULT_MODEL_STRATEGY, INPUT_SELECTORS } from "./constants.js";
 import { uploadAttachmentViaDataTransfer } from "./actions/remoteFileTransfer.js";
 import { ensureThinkingTime } from "./actions/thinkingTime.js";
 import { startThinkingStatusMonitor } from "./actions/thinkingStatus.js";
@@ -57,21 +59,38 @@ import {
 import { estimateTokenCount, withRetries, delay } from "./utils.js";
 import { formatElapsed } from "../oracle/format.js";
 import type { BrowserModelSelectionEvidence } from "../sessionStore.js";
-import { CHATGPT_URL, DEFAULT_MODEL_STRATEGY } from "./constants.js";
 import type { LaunchedChrome } from "chrome-launcher";
 import { BrowserAutomationError } from "../oracle/errors.js";
 import { alignPromptEchoPair, buildPromptEchoMatcher } from "./reattachHelpers.js";
+import {
+  recordGleanAnswer,
+  recordGleanSubmitted,
+  scheduleGleanCrash,
+  registerGleanBrowserTermination,
+  type TeardownDeadline,
+} from "../glean/result.js";
 import { buildConversationTurnCountExpression } from "./conversationTurns.js";
-import type { ProfileRunLock } from "./profileState.js";
+import type { ProfileRunLock, ChromeOwnerRecord } from "./profileState.js";
 import {
   cleanupStaleProfileState,
   acquireProfileRunLock,
   findRunningChromeDebugTargetForProfile,
+  isProcessAlive,
+  readChromeOwnerRecord,
   readChromePid,
   readDevToolsPort,
+  readProcessBirth,
+  readProcessGroupId,
+  removeChromeOwnerRecord,
   shouldCleanupManualLoginProfileState,
+  terminateOwnedProcessGroup,
   terminateRecordedChromeForProfile,
+  listProcessGroupPids,
+  publishChromeOwnerLeaseReleased,
+  publishChromeOwnerLeaseAcquired,
   verifyDevToolsReachable,
+  verifyLiveChromeOwnerIdentity,
+  writeChromeOwnerRecord,
   writeChromePid,
   writeDevToolsActivePort,
 } from "./profileState.js";
@@ -145,6 +164,36 @@ export function redactBrowserConfigForDebugLogForTest(
 ): Record<string, unknown> {
   return redactBrowserConfigForDebugLog(config);
 }
+async function readGleanSessionReport(
+  Network: ChromeClient["Network"],
+): Promise<BrowserSessionReport> {
+  const response = await Network.getCookies({ urls: COOKIE_URLS });
+  // Explicitly project metadata; never spread CDP cookies because their value is bearer material.
+  const cookies = new Map<string, BrowserSessionReport["cookies"][number]>();
+  for (const cookie of response.cookies ?? []) {
+    const name = typeof cookie.name === "string" ? cookie.name : "";
+    const domain = typeof cookie.domain === "string" ? cookie.domain : "";
+    if (!name || !domain) continue;
+    let expires: string | null = null;
+    if (
+      typeof cookie.expires === "number" &&
+      Number.isFinite(cookie.expires) &&
+      cookie.expires > 0
+    ) {
+      const date = new Date(cookie.expires * 1000);
+      if (!Number.isNaN(date.getTime())) {
+        expires = date.toISOString();
+      }
+    }
+    const reportCookie = { name, domain, expires_at: expires };
+    cookies.set(`${name}\u0000${domain}`, reportCookie);
+  }
+  return {
+    authenticated: true,
+    checked_at: new Date().toISOString(),
+    cookies: [...cookies.values()],
+  };
+}
 
 function isCloudflareChallengeError(error: unknown): error is BrowserAutomationError {
   if (!(error instanceof BrowserAutomationError)) return false;
@@ -204,7 +253,11 @@ export function classifyPreservedBrowserErrorForTest(
 // defaults to Standard effort. ensureThinkingTime() already handles the
 // "already-selected" case as a no-op, so always attempting it is safe.
 
-type ChatGptUiWarningType = "rate_limit" | "temporary_unavailable" | "auth_or_challenge";
+type ChatGptUiWarningType =
+  | "rate_limit"
+  | "temporary_unavailable"
+  | "auth_or_challenge"
+  | "stream_interrupted";
 
 type ChatGptUiWarning = {
   type: ChatGptUiWarningType;
@@ -230,6 +283,16 @@ function classifyChatGptUiWarningText(text: string): ChatGptUiWarningType | null
     /\bslow down\b/.test(normalized)
   ) {
     return "rate_limit";
+  }
+  // ChatGPT renders "Connection interrupted. Waiting for the complete answer" while the
+  // stream is broken but the turn is still expected to land. It is neither a rate limit
+  // nor an outage nor an auth challenge, so it gets its own category: classification only,
+  // callers keep their existing timeout and retry policy.
+  if (
+    /\bconnection interrupted\b/.test(normalized) ||
+    /\bwaiting for the complete answer\b/.test(normalized)
+  ) {
+    return "stream_interrupted";
   }
   if (
     /\btemporarily unavailable\b/.test(normalized) ||
@@ -293,7 +356,7 @@ async function collectChatGptUiWarnings(
       awaitPromise: true,
       returnByValue: true,
       expression: `(() => {
-        const warningPattern = /too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit|rate limited|slow down|try again later|temporarily unavailable|something went wrong|failed to generate|verify you are human|unusual activity|cloudflare|challenge|login required|sign in/i;
+        const warningPattern = /too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit|rate limited|slow down|try again later|temporarily unavailable|something went wrong|failed to generate|verify you are human|unusual activity|cloudflare|challenge|login required|sign in|connection interrupted|waiting for the complete answer/i;
         const selectors = [
           '[role="alert"]',
           '[role="status"]',
@@ -397,6 +460,8 @@ function formatChatGptUiWarningType(type: ChatGptUiWarningType): string {
       return "temporary-unavailable";
     case "auth_or_challenge":
       return "authentication/challenge";
+    case "stream_interrupted":
+      return "interrupted-stream";
   }
 }
 
@@ -729,6 +794,12 @@ export function maybeArchiveCompletedConversationForTest(
   return maybeArchiveCompletedConversation(args);
 }
 
+export type SubmissionEffect =
+  | "not_attempted"
+  | "dispatch_attempted"
+  | "commit_confirmed"
+  | "unknown";
+
 type BrowserSubmissionResult = {
   baselineTurns: number | null;
   baselineAssistantText: string | null;
@@ -736,30 +807,12 @@ type BrowserSubmissionResult = {
   deepResearchTargetBaselineCaptured?: boolean;
 };
 
-async function captureDeepResearchTargetBaseline(
-  client: ChromeClient,
-  logger: BrowserLogger,
-): Promise<{ targetKeys: string[]; captured: boolean }> {
-  try {
-    return { targetKeys: await captureDeepResearchTargetKeys(client), captured: true };
-  } catch {
-    logger(
-      "[browser] Deep Research target baseline unavailable; retaining conversation-turn owner scoping.",
-    );
-    return { targetKeys: [], captured: false };
-  }
-}
-
-type BrowserSubmissionFallback = {
-  prompt: string;
-  attachments: BrowserAttachment[];
-};
-
 async function runSubmissionWithRecovery({
   prompt,
   attachments,
   fallbackSubmission,
   submit,
+  onSubmissionAttempted,
   reloadPromptComposer,
   prepareFallbackSubmission,
   logger,
@@ -767,7 +820,12 @@ async function runSubmissionWithRecovery({
   prompt: string;
   attachments: BrowserAttachment[];
   fallbackSubmission?: BrowserSubmissionFallback;
-  submit: (prompt: string, attachments: BrowserAttachment[]) => Promise<BrowserSubmissionResult>;
+  submit: (
+    prompt: string,
+    attachments: BrowserAttachment[],
+    onSubmissionAttempted: () => Promise<void>,
+  ) => Promise<BrowserSubmissionResult>;
+  onSubmissionAttempted: () => Promise<void>;
   reloadPromptComposer: () => Promise<void>;
   prepareFallbackSubmission: () => Promise<void>;
   logger: BrowserLogger;
@@ -776,11 +834,22 @@ async function runSubmissionWithRecovery({
   let currentAttachments = attachments;
   let retriedDeadComposer = false;
   let usedFallbackSubmission = false;
+  let submissionEffect: SubmissionEffect = "not_attempted";
 
   while (true) {
     try {
-      return await submit(currentPrompt, currentAttachments);
+      const markDispatchAttempted = async (): Promise<void> => {
+        submissionEffect = "dispatch_attempted";
+        await onSubmissionAttempted();
+      };
+      const result = await submit(currentPrompt, currentAttachments, markDispatchAttempted);
+      submissionEffect = "commit_confirmed";
+      return result;
     } catch (error) {
+      if (submissionEffect !== "not_attempted") {
+        submissionEffect = "unknown";
+        throw error;
+      }
       const isDeadComposer = hasBrowserErrorCode(error, "dead-composer");
       if (isDeadComposer && !retriedDeadComposer) {
         retriedDeadComposer = true;
@@ -802,18 +871,44 @@ async function runSubmissionWithRecovery({
     }
   }
 }
-
 export async function runSubmissionWithRecoveryForTest(args: {
   prompt: string;
   attachments: BrowserAttachment[];
   fallbackSubmission?: BrowserSubmissionFallback;
-  submit: (prompt: string, attachments: BrowserAttachment[]) => Promise<BrowserSubmissionResult>;
+  submit: (
+    prompt: string,
+    attachments: BrowserAttachment[],
+    onSubmissionAttempted: () => Promise<void>,
+  ) => Promise<BrowserSubmissionResult>;
+  onSubmissionAttempted?: () => Promise<void>;
   reloadPromptComposer: () => Promise<void>;
   prepareFallbackSubmission: () => Promise<void>;
   logger: BrowserLogger;
 }): Promise<BrowserSubmissionResult> {
-  return runSubmissionWithRecovery(args);
+  return runSubmissionWithRecovery({
+    ...args,
+    onSubmissionAttempted: args.onSubmissionAttempted ?? (async () => {}),
+  });
 }
+
+async function captureDeepResearchTargetBaseline(
+  client: ChromeClient,
+  logger: BrowserLogger,
+): Promise<{ targetKeys: string[]; captured: boolean }> {
+  try {
+    return { targetKeys: await captureDeepResearchTargetKeys(client), captured: true };
+  } catch {
+    logger(
+      "[browser] Deep Research target baseline unavailable; retaining conversation-turn owner scoping.",
+    );
+    return { targetKeys: [], captured: false };
+  }
+}
+
+type BrowserSubmissionFallback = {
+  prompt: string;
+  attachments: BrowserAttachment[];
+};
 
 function resolveRemoteTabLeaseProfileDir(
   config: ReturnType<typeof resolveBrowserConfig>,
@@ -911,12 +1006,311 @@ function buildSkippedModelSelectionEvidence(
   };
 }
 
-export async function runBrowserMode(options: BrowserRunOptions): Promise<BrowserRunResult> {
-  const promptText = options.prompt?.trim();
-  if (!promptText) {
-    throw new Error("Prompt text is required when using browser mode.");
+type ActiveBrowserTermination = {
+  terminate: (deadline?: TeardownDeadline) => Promise<void>;
+  profileDir: string;
+  chrome: LaunchedChrome | null;
+  cleanupAfterTermination?: () => Promise<unknown>;
+  removeGleanTermination?: () => void;
+};
+
+let activeBrowserTermination: ActiveBrowserTermination | null = null;
+
+// A standalone termination (no deadline supplied by a Glean run) still needs
+// one absolute bound of its own, so it gets a fresh deadline built from this
+// budget rather than running unbounded.
+const TERMINATION_BUDGET_MS = 4_000;
+// The launcher kill attempt gets a fixed slice of the shared budget: a
+// wedged chrome-launcher handle must not consume the whole deadline before
+// the verified fallback (which does real process-group work) gets a turn.
+const BROWSER_KILL_STEP_CAP_MS = 500;
+
+function createTerminationDeadline(budgetMs: number): TeardownDeadline {
+  const deadlineAt = Date.now() + budgetMs;
+  return { remainingMs: () => Math.max(0, deadlineAt - Date.now()) };
+}
+
+type BoundedTerminationStepResult<T> = {
+  completed: boolean;
+  succeeded: boolean;
+  value?: T;
+};
+
+type BrowserTerminationState = {
+  verified: boolean;
+};
+
+// Bounds one step of a termination sequence by what remains of the single
+// shared deadline (optionally capped tighter), rather than a fresh
+// independent window per step. A step never even starts once the deadline
+// is already exhausted: an abandoned step keeps running in the background
+// (Node cannot cancel an in-flight promise), but no *new* destructive step —
+// most importantly the profile-state deletion in finishVerifiedChromeCleanup —
+// may begin once ownership is about to be relinquished.
+async function runDeadlineBoundedStep<T>(
+  operation: () => Promise<T> | T,
+  deadline: TeardownDeadline,
+  capMs?: number,
+): Promise<BoundedTerminationStepResult<T>> {
+  const remaining = deadline.remainingMs();
+  if (remaining <= 0) {
+    return { completed: false, succeeded: false };
+  }
+  const timeoutMs = capMs === undefined ? remaining : Math.min(capMs, remaining);
+  return await new Promise<BoundedTerminationStepResult<T>>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      settled = true;
+      resolve({ completed: false, succeeded: false });
+    }, timeoutMs);
+    void Promise.resolve()
+      .then(operation)
+      .then((value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ completed: true, succeeded: true, value });
+      })
+      .catch(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ completed: true, succeeded: false });
+      });
+  });
+}
+
+async function finishVerifiedChromeCleanup(
+  profileDir: string,
+  logger: BrowserLogger,
+): Promise<void> {
+  await cleanupStaleProfileState(profileDir, logger, {
+    lockRemovalMode: "if_oracle_pid_dead",
+  }).catch(() => undefined);
+  // cleanupStaleProfileState intentionally preserves the pid marker; once
+  // ownership is verified gone there is no browser left to reattach to, so
+  // remove every ownership artifact including the owner record itself.
+  await rm(path.join(profileDir, "chrome.pid"), { force: true }).catch(() => undefined);
+  await rm(path.join(profileDir, "oracle-automation.lock"), { force: true }).catch(() => undefined);
+  await rm(path.join(profileDir, "oracle-tab-leases.json"), { force: true }).catch(() => undefined);
+  await rm(path.join(profileDir, "oracle-tab-leases.lock"), {
+    recursive: true,
+    force: true,
+  }).catch(() => undefined);
+  await removeChromeOwnerRecord(profileDir);
+}
+
+// Splits whatever remains of the shared deadline between the graceful and
+// forceful signalling phases of terminateOwnedProcessGroup, capped at its
+// historical 500ms-per-phase default. A near-exhausted deadline still gets a
+// real (if short) SIGKILL phase instead of spending everything left on the
+// SIGTERM wait alone.
+function boundedProcessGroupTimeouts(deadline: TeardownDeadline): {
+  gracefulTimeoutMs: number;
+  killTimeoutMs: number;
+} {
+  const perPhase = Math.max(50, Math.min(500, Math.floor(deadline.remainingMs() / 2)));
+  return { gracefulTimeoutMs: perPhase, killTimeoutMs: perPhase };
+}
+
+async function terminateBrowserFromProfile(
+  profileDir: string,
+  logger: BrowserLogger,
+  fallbackPid?: number,
+  deadline?: TeardownDeadline,
+): Promise<boolean> {
+  const groupTimeouts = deadline ? boundedProcessGroupTimeouts(deadline) : undefined;
+  const record = await readChromeOwnerRecord(profileDir);
+  const recordedPid = await readChromePid(profileDir);
+  if (record && record.pid === recordedPid) {
+    const verification = await verifyLiveChromeOwnerIdentity(record);
+    if (verification === "mismatch") {
+      // A pid is never reused while its original owner is alive, so a live
+      // process under this pid with a different pgid/birth/executable proves
+      // our launched Chrome already exited. Never signal the current
+      // occupant. It does not, however, prove that descendants from the
+      // original process group have also exited.
+      const remainingMembers = await listProcessGroupPids(record.pgid);
+      if (remainingMembers.length > 0) {
+        logger(
+          `[browser] Recorded Chrome leader ${record.pid} no longer matches its persisted identity, but process group ${record.pgid} still has live members (${remainingMembers.join(", ")}); retaining ${profileDir} as owned.`,
+        );
+        return false;
+      }
+      logger(
+        `[browser] Recorded Chrome pid ${record.pid} no longer matches its persisted identity for ${profileDir}; process group ${record.pgid} is empty, so cleanup is verified without signalling the current occupant.`,
+      );
+      await finishVerifiedChromeCleanup(profileDir, logger);
+      return true;
+    }
+    // "dead": the leader already exited. A leader-exits-first descendant can
+    // still share pgid, so this still runs the group-signal/poll pass —
+    // kill(-pgid, …) reaches survivors without needing the leader alive.
+    const killed = await terminateOwnedProcessGroup(
+      record,
+      (message) => logger(`[browser] ${message}`),
+      groupTimeouts,
+    );
+    if (killed) {
+      await finishVerifiedChromeCleanup(profileDir, logger);
+    }
+    return killed;
   }
 
+  // No persisted identity to verify against (profile predates the owner
+  // record, or it no longer matches chrome.pid): fall back to the launcher's
+  // own live pid, still polling the whole process group rather than only the
+  // leader.
+  const pid = recordedPid ?? fallbackPid ?? null;
+  if (!pid || !isProcessAlive(pid)) {
+    return false;
+  }
+  const launcherOwnsPid = fallbackPid !== undefined && recordedPid === fallbackPid;
+  if (recordedPid && !launcherOwnsPid) {
+    // A profile marker is not ownership proof by itself. This helper verifies
+    // the process command line contains this profile before signalling it.
+    const verified = await terminateRecordedChromeForProfile(profileDir, logger);
+    if (!verified) return false;
+    await finishVerifiedChromeCleanup(profileDir, logger);
+    return true;
+  }
+  if (!recordedPid) {
+    // A pid supplied by the live launcher handle is trusted; never use an
+    // unverified profile-only pid as a fallback.
+    await writeChromePid(profileDir, pid);
+  }
+  const livePgid = (await readProcessGroupId(pid)) ?? pid;
+  const killed = await terminateOwnedProcessGroup(
+    { pid, pgid: livePgid },
+    (message) => logger(`[browser] ${message}`),
+    groupTimeouts,
+  );
+  if (!killed) {
+    return false;
+  }
+  await finishVerifiedChromeCleanup(profileDir, logger);
+  return true;
+}
+
+function createBrowserTermination(
+  chrome: LaunchedChrome | null,
+  profileDir: string,
+  logger: BrowserLogger,
+  fallbackTermination?: (deadline: TeardownDeadline) => Promise<unknown>,
+  cleanupAfterTermination?: () => Promise<unknown>,
+  terminationState?: BrowserTerminationState,
+): (deadline?: TeardownDeadline) => Promise<void> {
+  let terminationPromise: Promise<void> | null = null;
+  const runFallback =
+    fallbackTermination ??
+    ((stepDeadline: TeardownDeadline) =>
+      terminateBrowserFromProfile(profileDir, logger, chrome?.pid, stepDeadline));
+  return async (suppliedDeadline?: TeardownDeadline) => {
+    if (!terminationPromise) {
+      // Idempotent: whichever caller arrives first fixes the one absolute
+      // deadline every step below shares; a later concurrent caller
+      // (deadline vs. signal vs. normal shutdown) just awaits this run.
+      const deadline = suppliedDeadline ?? createTerminationDeadline(TERMINATION_BUDGET_MS);
+      terminationPromise = (async () => {
+        await runDeadlineBoundedStep(() => chrome?.kill(), deadline, BROWSER_KILL_STEP_CAP_MS);
+        const fallbackResult = await runDeadlineBoundedStep(() => runFallback(deadline), deadline);
+        if (fallbackResult.succeeded && fallbackResult.value === true) {
+          if (terminationState) terminationState.verified = true;
+          if (cleanupAfterTermination) {
+            await runDeadlineBoundedStep(cleanupAfterTermination, deadline);
+          }
+        }
+      })().catch(() => undefined);
+    }
+    await terminationPromise;
+  };
+}
+// chrome may be null: chrome-launcher's launch() blocks until the DevTools port
+// answers, so a browser that never comes up leaves us with no handle at all. It
+// has still spawned a process and written chrome.pid into the profile, so a
+// profile-only registration is what lets a deadline reach it.
+function registerActiveBrowserTermination(
+  chrome: LaunchedChrome | null,
+  profileDir: string,
+  logger: BrowserLogger,
+  cleanupAfterTermination?: () => Promise<unknown>,
+): ActiveBrowserTermination {
+  activeBrowserTermination?.removeGleanTermination?.();
+  const registration: ActiveBrowserTermination = {
+    terminate: createBrowserTermination(
+      chrome,
+      profileDir,
+      logger,
+      undefined,
+      cleanupAfterTermination,
+    ),
+    profileDir,
+    chrome,
+    cleanupAfterTermination,
+  };
+  registration.removeGleanTermination =
+    registerGleanBrowserTermination((deadline) => registration.terminate(deadline)) ?? undefined;
+  activeBrowserTermination = registration;
+  return registration;
+}
+
+/**
+ * Force-terminate the browser owned by the current local run.
+ * The helper is intentionally idempotent because a CLI deadline can race normal teardown.
+ */
+export async function terminateActiveBrowser(deadline?: TeardownDeadline): Promise<void> {
+  const registration = activeBrowserTermination;
+  if (!registration) {
+    return;
+  }
+  const terminate = registration.terminate;
+  await terminate(deadline);
+  if (activeBrowserTermination === registration && registration.terminate === terminate) {
+    activeBrowserTermination = null;
+  }
+}
+
+// Cleans up after a failure in the window between a successful chrome
+// acquisition and this run finishing its own setup (most commonly a
+// tab-lease update rejecting). A browser this run launched itself is
+// exclusively ours to tear down; a reused (shared) manual-login browser is
+// never terminated here — another run's tab lease may still depend on it,
+// and this run has no reliable way to check that mid-failure, so releasing
+// only this run's own lease is the always-safe action.
+interface FailedChromeAcquisitionSetupParams {
+  tabLease: BrowserTabLease | null;
+  reusedChrome: LaunchedChrome | null;
+  chrome: LaunchedChrome;
+  terminateChrome: () => Promise<void>;
+  releaseTabLease: (handle: BrowserTabLease) => Promise<void>;
+}
+
+async function handleFailedChromeAcquisitionSetup(
+  params: FailedChromeAcquisitionSetupParams,
+): Promise<void> {
+  if (params.tabLease) {
+    await params.releaseTabLease(params.tabLease).catch(() => undefined);
+  }
+  if (!params.reusedChrome) {
+    await params.terminateChrome().catch(() => undefined);
+    if (activeBrowserTermination && activeBrowserTermination.chrome === params.chrome) {
+      activeBrowserTermination = null;
+    }
+  }
+}
+
+export async function handleFailedChromeAcquisitionSetupForTest(
+  params: FailedChromeAcquisitionSetupParams,
+): Promise<void> {
+  return handleFailedChromeAcquisitionSetup(params);
+}
+
+export async function runBrowserMode(options: BrowserRunOptions): Promise<BrowserRunResult> {
+  const gleanSession = options.gleanSession === true;
+  const promptText = options.prompt?.trim() ?? "";
+  if (!promptText && !gleanSession) {
+    throw new Error("Prompt text is required when using browser mode.");
+  }
   const attachments: BrowserAttachment[] = options.attachments ?? [];
   const fallbackSubmission = options.fallbackSubmission;
 
@@ -949,7 +1343,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
   const runtimeHintCb = options.runtimeHintCb;
   let lastTargetId: string | undefined;
   let lastUrl: string | undefined;
-  let promptSubmitted = false;
+  let runHadSubmission = false;
   let modelSelectionEvidence: BrowserModelSelectionEvidence | undefined;
   let tabLease: BrowserTabLease | null = null;
   let conversationUrlMonitor: ConversationUrlMonitor | null = null;
@@ -965,7 +1359,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       chromeTargetId: lastTargetId,
       tabUrl: lastUrl,
       conversationId,
-      promptSubmitted,
+      promptSubmitted: runHadSubmission,
       userDataDir,
       controllerPid: process.pid,
     };
@@ -982,13 +1376,20 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       logger(`Failed to persist runtime hint: ${message}`);
     }
   };
-  const markPromptSubmitted = async (): Promise<void> => {
-    if (promptSubmitted) {
+  const markRunSubmission = async (): Promise<void> => {
+    if (runHadSubmission) {
       return;
     }
-    promptSubmitted = true;
+    runHadSubmission = true;
+    // Persist the unsafe-to-retry state before any runtime hint or other
+    // post-submit network work can throw.
+    recordGleanSubmitted();
+    scheduleGleanCrash("submitted");
     await emitRuntimeHint();
     void conversationUrlMonitor?.schedule("post-submit", config.timeoutMs ?? 120_000);
+  };
+  const markSubmissionDispatchAttempted = async (): Promise<void> => {
+    await markRunSubmission();
   };
   if (config.debug || process.env.CHATGPT_DEVTOOLS_TRACE === "1") {
     logger(
@@ -1023,6 +1424,14 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     config = { ...config, debugPort: availablePort };
   }
 
+  // Session probes must use the dedicated local manual-login profile; the remote
+  // path's normal execution continues through prompt readiness and submission.
+  if (config.remoteChrome && gleanSession) {
+    throw new BrowserAutomationError(
+      "--glean-session cannot use --remote-chrome; run it against the dedicated local profile.",
+      { stage: "profile-config" },
+    );
+  }
   // Remote Chrome mode - connect to existing browser
   if (config.remoteChrome) {
     // Warn about ignored local-only options
@@ -1050,15 +1459,24 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
   const userDataDir = manualLogin
     ? manualProfileDir
     : await mkdtemp(path.join(await resolveUserDataBaseDir(), "oracle-browser-"));
+  const nonInteractiveRun = config.nonInteractive === true;
   const effectiveKeepBrowser = Boolean(config.keepBrowser);
   if (manualLogin) {
     // Learned: manual login reuses a persistent profile so cookies/SSO survive.
     await mkdir(userDataDir, { recursive: true });
     logger(`Manual login mode enabled; reusing persistent profile at ${userDataDir}`);
-    await assertManualLoginProfileReadyForRun({
-      userDataDir,
-      keepBrowser: effectiveKeepBrowser,
-    });
+    // A profile that will be authenticated by injected cookies does not need a
+    // prior interactive sign-in, and demanding one makes the unattended
+    // remote-host path impossible: there is no human at that machine to run
+    // first-time setup. Only require an initialised profile when nothing else
+    // can supply the session.
+    const hasCookieSource = Boolean(config.inlineCookies?.length || config.chromeCookiePath);
+    if (!hasCookieSource) {
+      await assertManualLoginProfileReadyForRun({
+        userDataDir,
+        keepBrowser: effectiveKeepBrowser,
+      });
+    }
   } else if (config.copyProfileSource) {
     const copiedProfileDirectory = await copyChromeProfile(
       config.copyProfileSource,
@@ -1075,64 +1493,116 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
 
   if (manualLogin) {
     tabLease = await acquireBrowserTabLease(userDataDir, {
-      maxConcurrentTabs: config.maxConcurrentTabs,
+      maxConcurrentTabs: nonInteractiveRun ? 1 : config.maxConcurrentTabs,
       timeoutMs: config.timeoutMs,
       logger,
       sessionId: options.sessionId,
     });
   }
-
   let acquiredChrome: { chrome: BrowserChrome; reusedChrome: LaunchedChrome | null };
   try {
     acquiredChrome = manualLogin
       ? await acquireManualLoginChromeForRun(userDataDir, config, logger, options.sessionId)
-      : {
-          chrome: await launchChrome(
-            {
-              ...config,
-              remoteChrome: config.remoteChrome,
-            },
-            userDataDir,
-            logger,
-          ),
-          reusedChrome: null,
-        };
+      : await acquireLocalChromeForRun(userDataDir, config, usingCopiedProfile, logger);
   } catch (error) {
     if (tabLease) {
       const handle = tabLease;
       tabLease = null;
       await handle.release().catch(() => undefined);
     }
-    if (usingCopiedProfile) {
-      await rm(userDataDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    // Copied profiles are removed by the verified termination operation. Do
+    // not delete here: a rejected or wedged launcher kill may leave ownership
+    // unverified, in which case preserving artifacts is the safe outcome.
     throw error;
   }
   const { chrome, reusedChrome } = acquiredChrome;
-  const chromeHost = (chrome as unknown as { host?: string }).host ?? "127.0.0.1";
-  if (tabLease) {
-    await tabLease.update({
-      chromeHost,
-      chromePort: chrome.port,
-    });
-  }
+  const chromeHost = chrome.host ?? "127.0.0.1";
+  const cleanupCopiedProfile = usingCopiedProfile
+    ? () => rm(userDataDir, { recursive: true, force: true })
+    : undefined;
+  const terminationState: BrowserTerminationState = { verified: false };
+  const terminateChrome = createBrowserTermination(
+    chrome,
+    userDataDir,
+    logger,
+    undefined,
+    cleanupCopiedProfile,
+    terminationState,
+  );
   let removeTerminationHooks: (() => void) | null = null;
+  let runTerminationRegistration: ActiveBrowserTermination;
   try {
-    removeTerminationHooks = registerTerminationHooks(
+    if (tabLease) {
+      await tabLease.update({
+        chromeHost,
+        chromePort: chrome.port,
+      });
+      // A live tab lease means an external reaper must never touch this
+      // profile's browser; mark that immediately, not just at teardown.
+      await publishChromeOwnerLeaseAcquired(userDataDir).catch(() => undefined);
+    }
+    const acquisitionRegistration = activeBrowserTermination;
+    if (
+      acquisitionRegistration &&
+      acquisitionRegistration.chrome === chrome &&
+      acquisitionRegistration.profileDir === userDataDir
+    ) {
+      // Preserve the acquisition registration object so a concurrent deadline
+      // cannot observe a gap between the two phases.
+      acquisitionRegistration.terminate = terminateChrome;
+      acquisitionRegistration.cleanupAfterTermination = cleanupCopiedProfile;
+      runTerminationRegistration = acquisitionRegistration;
+    } else if (!activeBrowserTermination) {
+      runTerminationRegistration = registerActiveBrowserTermination(
+        chrome,
+        userDataDir,
+        logger,
+        cleanupCopiedProfile,
+      );
+      runTerminationRegistration.terminate = terminateChrome;
+      runTerminationRegistration.cleanupAfterTermination = cleanupCopiedProfile;
+    } else {
+      // Another run registered a newer browser while this run was acquiring.
+      // Keep that newer registration active; this run still owns its local guard.
+      runTerminationRegistration = {
+        terminate: terminateChrome,
+        profileDir: userDataDir,
+        chrome,
+        cleanupAfterTermination: cleanupCopiedProfile,
+      };
+    }
+    try {
+      removeTerminationHooks = registerTerminationHooks(
+        chrome,
+        userDataDir,
+        effectiveKeepBrowser,
+        logger,
+        {
+          isInFlight: () => runStatus !== "complete",
+          emitRuntimeHint,
+          preserveUserDataDir: manualLogin,
+          terminate: runTerminationRegistration.terminate,
+          deferSignalExit: Boolean(runTerminationRegistration.removeGleanTermination),
+          // copy-profile is a throwaway copy of a signed-in profile; never leave the copied profile.
+          forceProfileCleanup: usingCopiedProfile,
+          terminateOnSignal: nonInteractiveRun && !effectiveKeepBrowser,
+        },
+      );
+    } catch {
+      // ignore failure; cleanup still happens below
+    }
+  } catch (error) {
+    await handleFailedChromeAcquisitionSetup({
+      tabLease,
+      reusedChrome,
       chrome,
-      userDataDir,
-      effectiveKeepBrowser,
-      logger,
-      {
-        isInFlight: () => runStatus !== "complete",
-        emitRuntimeHint,
-        preserveUserDataDir: manualLogin,
-        // copy-profile is a throwaway copy of a signed-in profile; never leave it on disk.
-        forceProfileCleanup: usingCopiedProfile,
+      terminateChrome,
+      releaseTabLease: (handle) => {
+        tabLease = null;
+        return handle.release();
       },
-    );
-  } catch {
-    // ignore failure; cleanup still happens below
+    });
+    throw error;
   }
 
   let client: ChromeClient | null = null;
@@ -1224,7 +1694,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
                   (liveness.matchedUrl ?? lastUrl)
                     ? extractConversationIdFromUrl(liveness.matchedUrl ?? lastUrl ?? "")
                     : undefined,
-                promptSubmitted,
+                promptSubmitted: runHadSubmission,
                 controllerPid: process.pid,
               },
             }),
@@ -1235,6 +1705,27 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     const raceWithDisconnect = <T>(promise: Promise<T>): Promise<T> =>
       Promise.race([promise, disconnectPromise]);
     const { Network, Page, Runtime, Input, DOM, Target } = client;
+    const completeSessionProbe = async (): Promise<BrowserRunResult> => {
+      const session = await readGleanSessionReport(Network);
+      runStatus = "complete";
+      return {
+        answerText: "",
+        answerMarkdown: "",
+        session,
+        tookMs: Date.now() - startedAt,
+        answerTokens: 0,
+        answerChars: 0,
+        chromePid: chrome.pid,
+        chromePort: chrome.port,
+        chromeHost,
+        userDataDir,
+        chromeTargetId: lastTargetId,
+        tabUrl: lastUrl,
+        conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
+        promptSubmitted: false,
+        controllerPid: process.pid,
+      };
+    };
 
     const domainEnablers = [Network.enable({}), Page.enable(), Runtime.enable()];
     if (DOM && typeof DOM.enable === "function") {
@@ -1333,7 +1824,14 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       }
       await raceWithDisconnect(ensureNotBlocked(Runtime, config.headless, logger));
       await raceWithDisconnect(ensureLoggedIn(Runtime, logger));
-      await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
+      if (gleanSession) {
+        return await completeSessionProbe();
+      }
+      await raceWithDisconnect(
+        ensurePromptReady(Runtime, config.inputTimeoutMs, logger, {
+          allowLoginWait: config.nonInteractive !== true,
+        }),
+      );
       if (isResumingConversation) {
         await raceWithDisconnect(
           waitForResumedConversationHydration(Runtime, config.inputTimeoutMs, logger, {
@@ -1354,19 +1852,26 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           runtime: Runtime,
           logger,
           appliedCookies,
-          manualLogin,
+          manualLogin: manualLogin && config.nonInteractive !== true,
           timeoutMs: config.timeoutMs,
           profileDir: userDataDir,
           keepBrowser: effectiveKeepBrowser,
         }),
       );
+      if (gleanSession) {
+        return await completeSessionProbe();
+      }
 
       if (isResumingConversation) {
         await raceWithDisconnect(
           navigateToChatGPT(Page, Runtime, config.resumeConversationUrl as string, logger),
         );
         await raceWithDisconnect(ensureNotBlocked(Runtime, config.headless, logger));
-        await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
+        await raceWithDisconnect(
+          ensurePromptReady(Runtime, config.inputTimeoutMs, logger, {
+            allowLoginWait: config.nonInteractive !== true,
+          }),
+        );
       } else if (config.url !== baseUrl) {
         await raceWithDisconnect(
           navigateToPromptReadyWithFallback(Page, Runtime, {
@@ -1378,7 +1883,11 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           }),
         );
       } else {
-        await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
+        await raceWithDisconnect(
+          ensurePromptReady(Runtime, config.inputTimeoutMs, logger, {
+            allowLoginWait: config.nonInteractive !== true,
+          }),
+        );
       }
       if (isResumingConversation) {
         // A resumed thread loads its prior history after navigation; ChatGPT can reset the
@@ -1509,8 +2018,6 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       const thinkingTargetModel = modelStrategy === "select" ? config.desiredModel : null;
       await raceWithDisconnect(
         withRetries(() => ensureThinkingTime(Runtime, thinkingTime, logger, thinkingTargetModel), {
-          retries: 2,
-          delayMs: 300,
           onRetry: (attempt, error) => {
             if (options.verbose) {
               logger(
@@ -1536,7 +2043,14 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       profileLock = null;
       await handle.release().catch(() => undefined);
     };
-    const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
+    const submitOnce = async (
+      prompt: string,
+      submissionAttachments: BrowserAttachment[],
+      onSubmissionAttempted: () => Promise<void>,
+    ) => {
+      logger(
+        `[browser] Preparing prompt submission (${prompt.length.toLocaleString()} chars, ${submissionAttachments.length} attachment${submissionAttachments.length === 1 ? "" : "s"})`,
+      );
       const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
       const baselineAssistantText =
         typeof baselineSnapshot?.text === "string" ? baselineSnapshot.text.trim() : "";
@@ -1545,7 +2059,6 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         name: path.basename(a.path),
         generatedBundle: a.generatedBundle === true,
       }));
-      let inputOnlyAttachments = false;
       await raceWithDisconnect(clearPromptComposer(Runtime, logger));
       await raceWithDisconnect(ensurePromptReady(Runtime, config.inputTimeoutMs, logger));
       if (submissionAttachments.length > 0) {
@@ -1553,32 +2066,40 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           throw new Error("Chrome DOM domain unavailable while uploading attachments.");
         }
         await clearComposerAttachments(Runtime, 5_000, logger);
+        const attachmentTotalBytes = submissionAttachments.reduce(
+          (sum, a) => sum + (a.sizeBytes ?? 0),
+          0,
+        );
         for (
           let attachmentIndex = 0;
           attachmentIndex < submissionAttachments.length;
           attachmentIndex += 1
         ) {
           const attachment = submissionAttachments[attachmentIndex];
-          logger(`Uploading attachment: ${attachment.displayPath}`);
-          const uiConfirmed = await uploadAttachmentFile(
+          logger(
+            `[browser] Uploading attachment ${attachmentIndex + 1}/${submissionAttachments.length}` +
+              (logger.verbose ? `: ${attachment.displayPath}` : ""),
+          );
+          await uploadAttachmentFile(
             { runtime: Runtime, dom: DOM, input: Input },
             attachment,
             logger,
-            { expectedCount: attachmentIndex + 1 },
+            {
+              expectedCount: attachmentIndex + 1,
+              attachmentIndex: attachmentIndex + 1,
+              totalCount: submissionAttachments.length,
+              totalBytes: attachmentTotalBytes,
+            },
           );
-          if (!uiConfirmed) {
-            inputOnlyAttachments = true;
-          }
           await delay(500);
         }
-        // Scale timeout based on number of files: base 45s + 20s per additional file.
         const baseTimeout = config.inputTimeoutMs ?? 30_000;
         const perFileTimeout = 20_000;
         const waitBudget =
           Math.max(baseTimeout, 45_000) + (submissionAttachments.length - 1) * perFileTimeout;
         const attachmentWaitBudget = Math.max(config.attachmentTimeoutMs ?? 0, waitBudget);
         await waitForAttachmentCompletion(Runtime, attachmentWaitBudget, attachmentNames, logger);
-        logger("All attachments uploaded");
+        logger("[browser] All attachments uploaded");
       }
       if (deepResearch) {
         await raceWithDisconnect(
@@ -1600,7 +2121,6 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         );
       }
       let baselineTurns = await readConversationTurnCount(Runtime, logger);
-      // Learned: return baselineTurns so assistant polling can ignore earlier content.
       const providerState: Record<string, unknown> = {
         runtime: Runtime,
         input: Input,
@@ -1610,7 +2130,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         attachmentTimeoutMs: config.attachmentTimeoutMs ?? undefined,
         baselineTurns: baselineTurns ?? undefined,
         attachmentNames: attachmentExpectations,
-        onPromptSubmitted: markPromptSubmitted,
+        onSubmissionAttempted,
       };
       const deepResearchTargetBaseline =
         deepResearch && client
@@ -1623,36 +2143,31 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         log: logger,
         state: providerState,
       });
-      await markPromptSubmitted();
       const providerBaselineTurns = providerState.baselineTurns;
       if (typeof providerBaselineTurns === "number" && Number.isFinite(providerBaselineTurns)) {
         baselineTurns = providerBaselineTurns;
       }
       if (attachmentNames.length > 0) {
-        if (inputOnlyAttachments) {
-          logger(
-            "Attachment UI did not render before send; skipping user-turn attachment verification.",
+        const verified = await waitForUserTurnAttachments(
+          Runtime,
+          attachmentNames,
+          20_000,
+          logger,
+          {
+            minTurnIndex: baselineTurns ?? undefined,
+            expectedPrompt: prompt,
+            expectedConversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
+          },
+        );
+        if (!verified) {
+          // The prompt is already spent. Preserve the answer only if the sent
+          // turn proves every selected context file arrived with it.
+          throw new BrowserAutomationError(
+            "Sent user message did not expose the expected attachments.",
+            { stage: "verify-attachments", code: "attachment-delivery-uncertain" },
           );
-        } else {
-          const verified = await waitForUserTurnAttachments(
-            Runtime,
-            attachmentNames,
-            20_000,
-            logger,
-            {
-              minTurnIndex: baselineTurns ?? undefined,
-              expectedPrompt: prompt,
-              expectedConversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-            },
-          );
-          if (!verified) {
-            logger(
-              "Sent user message did not expose attachment UI; continuing after upload check.",
-            );
-          } else {
-            logger("Verified attachments present on sent user message");
-          }
         }
+        logger("Verified attachments present on sent user message");
       }
       return {
         baselineTurns,
@@ -1677,8 +2192,11 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         prompt: promptText,
         attachments,
         fallbackSubmission,
-        submit: (submissionPrompt, submissionAttachments) =>
-          raceWithDisconnect(submitOnce(submissionPrompt, submissionAttachments)),
+        submit: (submissionPrompt, submissionAttachments, onSubmissionAttempted) =>
+          raceWithDisconnect(
+            submitOnce(submissionPrompt, submissionAttachments, onSubmissionAttempted),
+          ),
+        onSubmissionAttempted: markSubmissionDispatchAttempted,
         reloadPromptComposer,
         prepareFallbackSubmission: async () => {
           await raceWithDisconnect(clearPromptComposer(Runtime, logger));
@@ -1710,6 +2228,14 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           },
         ),
       );
+      recordGleanAnswer({
+        answer: researchResult.text,
+        modelRequested: config.desiredModel ?? undefined,
+        modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+        selectionVerified: modelSelectionEvidence?.verified === true,
+        conversationUrl: lastUrl,
+      });
+      scheduleGleanCrash("answer");
       await updateConversationHint("post-deep-research", 15_000).catch(() => false);
       runStatus = "complete";
       const durationMs = Date.now() - startedAt;
@@ -1762,7 +2288,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         chromeTargetId: lastTargetId,
         tabUrl: lastUrl,
         conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-        promptSubmitted,
+        promptSubmitted: runHadSubmission,
         controllerPid: process.pid,
       };
     }
@@ -1863,7 +2389,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
               chromeTargetId: lastTargetId,
               tabUrl: lastUrl,
               conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-              promptSubmitted,
+              promptSubmitted: runHadSubmission,
               controllerPid: process.pid,
             },
           },
@@ -1952,7 +2478,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
               chromeTargetId: lastTargetId,
               tabUrl: lastUrl,
               conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-              promptSubmitted,
+              promptSubmitted: runHadSubmission,
               controllerPid: process.pid,
             };
             throw await createAssistantTimeoutError({
@@ -2138,6 +2664,13 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     answerText = initialTurn.answerText;
     answerMarkdown = initialTurn.answerMarkdown;
     answerHtml = initialTurn.answerHtml;
+    recordGleanAnswer({
+      answer: initialTurn.answerMarkdown || initialTurn.answerText,
+      modelRequested: config.desiredModel ?? undefined,
+      modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+      conversationUrl: lastUrl,
+    });
+    scheduleGleanCrash("answer");
 
     for (let index = 0; index < followUpPrompts.length; index += 1) {
       const followUpPrompt = followUpPrompts[index];
@@ -2149,8 +2682,11 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         const submission = await runSubmissionWithRecovery({
           prompt: followUpPrompt,
           attachments: [],
-          submit: (submissionPrompt, submissionAttachments) =>
-            raceWithDisconnect(submitOnce(submissionPrompt, submissionAttachments)),
+          submit: (submissionPrompt, submissionAttachments, onSubmissionAttempted) =>
+            raceWithDisconnect(
+              submitOnce(submissionPrompt, submissionAttachments, onSubmissionAttempted),
+            ),
+          onSubmissionAttempted: markSubmissionDispatchAttempted,
           reloadPromptComposer,
           prepareFallbackSubmission: async () => {
             await raceWithDisconnect(clearPromptComposer(Runtime, logger));
@@ -2168,6 +2704,13 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       answerText = turn.answerText;
       answerMarkdown = turn.answerMarkdown;
       answerHtml = turn.answerHtml;
+      recordGleanAnswer({
+        answer: turn.answerMarkdown || turn.answerText,
+        modelRequested: config.desiredModel ?? undefined,
+        modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+        selectionVerified: modelSelectionEvidence?.verified === true,
+        conversationUrl: lastUrl,
+      });
     }
 
     if (turns.length > 1) {
@@ -2207,7 +2750,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
             chromeTargetId: lastTargetId,
             tabUrl: lastUrl,
             conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-            promptSubmitted,
+            promptSubmitted: runHadSubmission,
             controllerPid: process.pid,
           },
         }),
@@ -2278,14 +2821,16 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       chromeTargetId: lastTargetId,
       tabUrl: lastUrl,
       conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-      promptSubmitted,
+      promptSubmitted: runHadSubmission,
       controllerPid: process.pid,
     };
   } catch (error) {
     const normalizedError = error instanceof Error ? error : new Error(String(error));
     const socketClosed = connectionClosedUnexpectedly || isWebSocketClosureError(normalizedError);
     connectionClosedUnexpectedly = connectionClosedUnexpectedly || socketClosed;
-    const preservedErrorKind = classifyPreservedBrowserError(normalizedError, config.headless);
+    const preservedErrorKind = gleanSession
+      ? null
+      : classifyPreservedBrowserError(normalizedError, config.headless);
     if (preservedErrorKind === "cloudflare-challenge") {
       if (usingCopiedProfile) {
         logger(
@@ -2305,7 +2850,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
         userDataDir,
         chromeTargetId: lastTargetId,
         tabUrl: lastUrl,
-        promptSubmitted,
+        promptSubmitted: runHadSubmission,
         controllerPid: process.pid,
       };
       const reuseProfileHint =
@@ -2381,7 +2926,7 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
             (liveness.matchedUrl ?? lastUrl)
               ? extractConversationIdFromUrl(liveness.matchedUrl ?? lastUrl ?? "")
               : undefined,
-          promptSubmitted,
+          promptSubmitted: runHadSubmission,
           controllerPid: process.pid,
         },
       },
@@ -2389,13 +2934,6 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     );
   } finally {
     await conversationUrlMonitor?.stop();
-    try {
-      if (!connectionClosedUnexpectedly) {
-        await client?.close();
-      }
-    } catch {
-      // ignore
-    }
     // Close the isolated tab once the response has been fully captured to prevent
     // tab accumulation across repeated runs. Keep the tab open on incomplete runs
     // so reattach can recover the response.
@@ -2443,6 +2981,38 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           logger,
         ).catch(() => false);
       }
+    }
+    if (
+      !keepBrowserOpen &&
+      !connectionClosedUnexpectedly &&
+      !terminatedRecordedChrome &&
+      typeof client?.Browser?.close === "function"
+    ) {
+      try {
+        // Chrome-launcher's kill path terminates the process tree before the
+        // profile cookie store is flushed. A browser-level CDP close gives
+        // persistent cookies installed for a session probe a durable next run.
+        await client.Browser.close();
+        logger("[browser] Requested graceful Chrome shutdown");
+        await delay(250);
+      } catch {
+        // The process may close the transport before acknowledging Browser.close.
+      }
+    }
+    try {
+      if (!connectionClosedUnexpectedly) {
+        await client?.close();
+      }
+    } catch {
+      // ignore
+    }
+    if (manualLogin) {
+      // Best-effort heartbeat so an external reaper (glean's Go-side web
+      // reaper) can see whether any Oracle-held lease is still live for this
+      // shared profile without needing to parse the tab-lease registry file.
+      await publishChromeOwnerLeaseReleased(userDataDir, tabLease?.id, keepBrowserOpen).catch(
+        () => undefined,
+      );
     }
     const closeOwnedRunTarget = async () => {
       if (!shouldCloseOwnedRunTarget || !isolatedTargetId || !chrome?.port) {
@@ -2505,14 +3075,8 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
     removeDialogHandler?.();
     removeTerminationHooks?.();
     if (!keepBrowserOpen) {
-      if (!connectionClosedUnexpectedly) {
-        try {
-          if (!terminatedRecordedChrome) {
-            await chrome.kill();
-          }
-        } catch {
-          // ignore kill failures
-        }
+      if (!connectionClosedUnexpectedly && !terminatedRecordedChrome) {
+        await terminateChrome();
       }
       if (manualLogin) {
         const shouldCleanup = await shouldCleanupManualLoginProfileState(
@@ -2524,13 +3088,18 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
           },
         );
         if (shouldCleanup) {
-          // Preserve the persistent manual-login profile, but clear stale reattach hints.
-          await cleanupStaleProfileState(userDataDir, logger, { lockRemovalMode: "never" }).catch(
-            () => undefined,
-          );
+          // Preserve the persistent manual-login profile, but clear stale reattach hints and
+          // singleton locks only after the recorded Chrome pid is confirmed dead.
+          await cleanupStaleProfileState(userDataDir, logger, {
+            lockRemovalMode: "if_oracle_pid_dead",
+          }).catch(() => undefined);
         }
-      } else {
+      } else if (terminationState.verified) {
         await rm(userDataDir, { recursive: true, force: true }).catch(() => undefined);
+      } else {
+        logger(
+          "[browser] Preserving profile because Chrome termination ownership was not verified.",
+        );
       }
       if (!connectionClosedUnexpectedly) {
         const totalSeconds = (Date.now() - startedAt) / 1000;
@@ -2546,6 +3115,10 @@ export async function runBrowserMode(options: BrowserRunOptions): Promise<Browse
       const handle = cleanupProfileLock;
       cleanupProfileLock = null;
       await handle.release().catch(() => undefined);
+    }
+    if (activeBrowserTermination === runTerminationRegistration) {
+      runTerminationRegistration.removeGleanTermination?.();
+      activeBrowserTermination = null;
     }
   }
 }
@@ -2724,8 +3297,76 @@ async function _assertNavigatedToHttp(
     details: { url: lastUrl || "(empty)" },
   });
 }
+async function terminateStaleChromeForNonInteractiveRun(
+  userDataDir: string,
+  logger: BrowserLogger,
+): Promise<void> {
+  let pid = await readChromePid(userDataDir);
+  if (!pid) {
+    const discovered = await findRunningChromeDebugTargetForProfile(userDataDir);
+    if (discovered) {
+      pid = discovered.pid;
+      await writeChromePid(userDataDir, pid);
+    }
+  }
+  if (pid && isProcessAlive(pid)) {
+    const terminated = await terminateRecordedChromeForProfile(userDataDir, logger);
+    if (terminated) {
+      const gracefulDeadline = Date.now() + 5_000;
+      while (isProcessAlive(pid) && Date.now() < gracefulDeadline) {
+        await delay(100);
+      }
+      if (isProcessAlive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+          logger(`Force-terminated stale Chrome pid ${pid} before starting a non-interactive run`);
+        } catch {
+          // The profile cleanup below still verifies liveness and Chrome ownership.
+        }
+      }
+    }
+  }
+  await cleanupStaleProfileState(userDataDir, logger, {
+    lockRemovalMode: "if_oracle_pid_dead",
+  });
+}
 
-export type BrowserChrome = LaunchedChrome & { host?: string };
+export type BrowserChrome = LaunchedChrome & { host?: string; resolvedExecutable?: string };
+
+// Persists the ownership identity of a browser this call actually launched
+// (never a reused one — see acquireManualLoginChromeForRun's ownership
+// gate). Best-effort: a launched Chrome without a capturable pgid/birth
+// simply has no owner record, and every consumer already treats a missing
+// record as "unknown identity, never touch."
+async function establishChromeOwnership(
+  userDataDir: string,
+  chrome: BrowserChrome,
+  logger: BrowserLogger,
+): Promise<void> {
+  if (!chrome.pid || !chrome.resolvedExecutable) return;
+  const [pgid, birth] = await Promise.all([
+    readProcessGroupId(chrome.pid),
+    readProcessBirth(chrome.pid),
+  ]);
+  if (pgid === null || birth === null) {
+    logger(
+      "[browser] Could not capture full process identity for the launched Chrome; ownership record will be skipped.",
+    );
+    return;
+  }
+  const record: ChromeOwnerRecord = {
+    pid: chrome.pid,
+    pgid,
+    executable: chrome.resolvedExecutable,
+    profileDir: userDataDir,
+    generation: randomUUID(),
+    birth,
+    controllerAlive: false,
+    leaseCount: 0,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeChromeOwnerRecord(userDataDir, record);
+}
 
 function detachKeptChromeProcess(chrome: Pick<LaunchedChrome, "process">): void {
   try {
@@ -2733,6 +3374,68 @@ function detachKeptChromeProcess(chrome: Pick<LaunchedChrome, "process">): void 
   } catch {
     // Best-effort only; cleanup should not mask the original browser result.
   }
+}
+
+// Acquires Chrome for the plain temp-profile and copy-profile local paths —
+// always a fresh, exclusively-owned launch, never a shared/reused browser.
+// Mirrors acquireManualLoginChromeForRun's own guard-before-launch shape: a
+// profile-only termination is armed before launchChrome() so a launch that
+// spawns a process and then rejects (or is abandoned mid-launch by a caller
+// deadline) still reaches cleanup, and for copy-profile removes the
+// throwaway signed-in profile copy.
+async function acquireLocalChromeForRun(
+  userDataDir: string,
+  config: ReturnType<typeof resolveBrowserConfig>,
+  usingCopiedProfile: boolean,
+  logger: BrowserLogger,
+  deps: { launch?: typeof launchChrome } = {},
+): Promise<{ chrome: BrowserChrome; reusedChrome: null }> {
+  const launch = deps.launch ?? launchChrome;
+  const cleanupCopiedProfile = usingCopiedProfile
+    ? () => rm(userDataDir, { recursive: true, force: true })
+    : undefined;
+  let acquisitionRegistration = registerActiveBrowserTermination(
+    null,
+    userDataDir,
+    logger,
+    cleanupCopiedProfile,
+  );
+  try {
+    const launchedChrome = await launch(
+      { ...config, remoteChrome: config.remoteChrome },
+      userDataDir,
+      logger,
+    );
+    // Arm the deadline teardown before any further acquisition work can wait.
+    acquisitionRegistration = registerActiveBrowserTermination(
+      launchedChrome,
+      userDataDir,
+      logger,
+      cleanupCopiedProfile,
+    );
+    if (launchedChrome.port && launchedChrome.pid) {
+      await writeChromePid(userDataDir, launchedChrome.pid);
+      await establishChromeOwnership(userDataDir, launchedChrome, logger);
+    }
+    return { chrome: launchedChrome, reusedChrome: null };
+  } catch (error) {
+    if (activeBrowserTermination === acquisitionRegistration) {
+      await acquisitionRegistration.terminate().catch(() => undefined);
+      acquisitionRegistration.removeGleanTermination?.();
+      activeBrowserTermination = null;
+    }
+    throw error;
+  }
+}
+
+export async function acquireLocalChromeForRunForTest(
+  userDataDir: string,
+  config: ReturnType<typeof resolveBrowserConfig>,
+  usingCopiedProfile: boolean,
+  logger: BrowserLogger,
+  deps: { launch?: typeof launchChrome } = {},
+): Promise<{ chrome: BrowserChrome; reusedChrome: null }> {
+  return acquireLocalChromeForRun(userDataDir, config, usingCopiedProfile, logger, deps);
 }
 
 export async function acquireManualLoginChromeForRun(
@@ -2758,10 +3461,29 @@ export async function acquireManualLoginChromeForRun(
     });
   }
 
+  let acquisitionRegistration: ActiveBrowserTermination | null = null;
+  let reusedChrome: LaunchedChrome | null = null;
   try {
-    const reusedChrome = await maybeReuse(userDataDir, logger, {
-      waitForPortMs: config.reuseChromeWaitMs,
-    });
+    // Arm a profile-only teardown BEFORE launching. chrome-launcher blocks in
+    // launch() until the DevTools port answers, so a browser that spawns but
+    // never becomes reachable would otherwise be unreachable to the run
+    // deadline and survive as an orphan — the exact shape of the incident.
+    const cleanupCopiedProfile = config.copyProfileSource
+      ? () => rm(userDataDir, { recursive: true, force: true })
+      : undefined;
+    acquisitionRegistration = registerActiveBrowserTermination(
+      null,
+      userDataDir,
+      logger,
+      cleanupCopiedProfile,
+    );
+    if (config.nonInteractive === true) {
+      await terminateStaleChromeForNonInteractiveRun(userDataDir, logger);
+    } else {
+      reusedChrome = await maybeReuse(userDataDir, logger, {
+        waitForPortMs: config.reuseChromeWaitMs,
+      });
+    }
     const chrome =
       reusedChrome ??
       (await launch(
@@ -2772,6 +3494,13 @@ export async function acquireManualLoginChromeForRun(
         userDataDir,
         logger,
       ));
+    // Arm the deadline teardown before any further acquisition work can wait.
+    acquisitionRegistration = registerActiveBrowserTermination(
+      chrome,
+      userDataDir,
+      logger,
+      cleanupCopiedProfile,
+    );
 
     // Persist while the launch lock is still held so parallel callers reuse
     // this Chrome instead of racing to start another one on the same profile.
@@ -2779,10 +3508,24 @@ export async function acquireManualLoginChromeForRun(
       await writeDevToolsActivePort(userDataDir, chrome.port);
       if (!reusedChrome && chrome.pid) {
         await writeChromePid(userDataDir, chrome.pid);
+        await establishChromeOwnership(userDataDir, chrome, logger);
       }
     }
 
     return { chrome, reusedChrome };
+  } catch (error) {
+    if (acquisitionRegistration && activeBrowserTermination === acquisitionRegistration) {
+      if (!reusedChrome) {
+        // A browser this call spawned itself is exclusively ours to tear
+        // down. A reused browser may belong to (or be shared with) another
+        // run's tab lease; terminating it here on our own acquisition
+        // failure would kill a browser this run never owned.
+        await acquisitionRegistration.terminate();
+      }
+      acquisitionRegistration.removeGleanTermination?.();
+      activeBrowserTermination = null;
+    }
+    throw error;
   } finally {
     if (launchLock) {
       await launchLock.release().catch(() => undefined);
@@ -2887,7 +3630,7 @@ async function runRemoteBrowserMode(
   let remoteTargetId: string | null = null;
   let tabLease: BrowserTabLease | null = null;
   let lastUrl: string | undefined;
-  let promptSubmitted = false;
+  let runHadSubmission = false;
   let modelSelectionEvidence: BrowserModelSelectionEvidence | undefined;
   let attachedExistingTab = false;
   let ownsTarget = true;
@@ -2905,7 +3648,7 @@ async function runRemoteBrowserMode(
           chromeTargetId: remoteTargetId ?? undefined,
           tabUrl: lastUrl,
           conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-          promptSubmitted,
+          promptSubmitted: runHadSubmission,
           controllerPid: process.pid,
         },
         modelSelectionEvidence,
@@ -2921,13 +3664,22 @@ async function runRemoteBrowserMode(
       logger(`Failed to persist runtime hint: ${message}`);
     }
   };
-  const markPromptSubmitted = async (): Promise<void> => {
-    if (promptSubmitted) {
+  const markRunSubmission = async (): Promise<void> => {
+    if (runHadSubmission) {
       return;
     }
-    promptSubmitted = true;
+    runHadSubmission = true;
+    // Remote and attach-running are still ordinary Glean asks. Persist their
+    // irreversible spend before writing fallible runtime hints, exactly like
+    // the local path; a crash in that window must never make a submitted turn
+    // look safe to retry.
+    recordGleanSubmitted();
+    scheduleGleanCrash("submitted");
     await emitRuntimeHint();
     void conversationUrlMonitor?.schedule("post-submit", config.timeoutMs ?? 120_000);
+  };
+  const markSubmissionDispatchAttempted = async (): Promise<void> => {
+    await markRunSubmission();
   };
   const startedAt = Date.now();
   let answerText = "";
@@ -3126,7 +3878,11 @@ async function runRemoteBrowserMode(
         },
       );
     }
-    const submitOnce = async (prompt: string, submissionAttachments: BrowserAttachment[]) => {
+    const submitOnce = async (
+      prompt: string,
+      submissionAttachments: BrowserAttachment[],
+      onSubmissionAttempted: () => Promise<void>,
+    ) => {
       const baselineSnapshot = await readAssistantSnapshot(Runtime).catch(() => null);
       const baselineAssistantText =
         typeof baselineSnapshot?.text === "string" ? baselineSnapshot.text.trim() : "";
@@ -3184,7 +3940,7 @@ async function runRemoteBrowserMode(
         attachmentTimeoutMs: config.attachmentTimeoutMs ?? undefined,
         baselineTurns: baselineTurns ?? undefined,
         attachmentNames: attachmentExpectations,
-        onPromptSubmitted: markPromptSubmitted,
+        onSubmissionAttempted,
       };
       const deepResearchTargetBaseline =
         deepResearch && client
@@ -3197,7 +3953,6 @@ async function runRemoteBrowserMode(
         log: logger,
         state: providerState,
       });
-      await markPromptSubmitted();
       const providerBaselineTurns = providerState.baselineTurns;
       if (typeof providerBaselineTurns === "number" && Number.isFinite(providerBaselineTurns)) {
         baselineTurns = providerBaselineTurns;
@@ -3223,7 +3978,9 @@ async function runRemoteBrowserMode(
       prompt: promptText,
       attachments,
       fallbackSubmission: options.fallbackSubmission,
-      submit: submitOnce,
+      submit: (submissionPrompt, submissionAttachments, onSubmissionAttempted) =>
+        submitOnce(submissionPrompt, submissionAttachments, onSubmissionAttempted),
+      onSubmissionAttempted: markSubmissionDispatchAttempted,
       reloadPromptComposer,
       prepareFallbackSubmission: async () => {
         await clearPromptComposer(Runtime, logger);
@@ -3250,6 +4007,14 @@ async function runRemoteBrowserMode(
           targetBaselineCaptured: deepResearchTargetBaselineCaptured,
         },
       );
+      recordGleanAnswer({
+        answer: researchResult.text,
+        modelRequested: config.desiredModel ?? undefined,
+        modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+        selectionVerified: modelSelectionEvidence?.verified === true,
+        conversationUrl: lastUrl,
+      });
+      scheduleGleanCrash("answer");
       await activeConversationUrlMonitor.update("post-deep-research", 15_000).catch(() => false);
       const durationMs = Date.now() - startedAt;
       const tokens = estimateTokenCount(researchResult.text);
@@ -3300,7 +4065,7 @@ async function runRemoteBrowserMode(
         chromeTargetId: remoteTargetId ?? undefined,
         tabUrl: lastUrl,
         conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-        promptSubmitted,
+        promptSubmitted: runHadSubmission,
         controllerPid: process.pid,
       };
     }
@@ -3398,7 +4163,7 @@ async function runRemoteBrowserMode(
               chromeTargetId: remoteTargetId ?? undefined,
               tabUrl: lastUrl,
               conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-              promptSubmitted,
+              promptSubmitted: runHadSubmission,
               controllerPid: process.pid,
             },
           },
@@ -3485,7 +4250,7 @@ async function runRemoteBrowserMode(
               chromeTargetId: remoteTargetId ?? undefined,
               tabUrl: lastUrl,
               conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-              promptSubmitted,
+              promptSubmitted: runHadSubmission,
               controllerPid: process.pid,
             };
             throw await createAssistantTimeoutError({
@@ -3636,6 +4401,13 @@ async function runRemoteBrowserMode(
     answerText = initialTurn.answerText;
     answerMarkdown = initialTurn.answerMarkdown;
     answerHtml = initialTurn.answerHtml;
+    recordGleanAnswer({
+      answer: initialTurn.answerMarkdown || initialTurn.answerText,
+      modelRequested: config.desiredModel ?? undefined,
+      modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+      conversationUrl: lastUrl,
+    });
+    scheduleGleanCrash("answer");
 
     for (let index = 0; index < followUpPrompts.length; index += 1) {
       const followUpPrompt = followUpPrompts[index];
@@ -3645,7 +4417,9 @@ async function runRemoteBrowserMode(
       const submission = await runSubmissionWithRecovery({
         prompt: followUpPrompt,
         attachments: [],
-        submit: submitOnce,
+        submit: (submissionPrompt, submissionAttachments, onSubmissionAttempted) =>
+          submitOnce(submissionPrompt, submissionAttachments, onSubmissionAttempted),
+        onSubmissionAttempted: markSubmissionDispatchAttempted,
         reloadPromptComposer,
         prepareFallbackSubmission: async () => {
           await clearPromptComposer(Runtime, logger);
@@ -3660,6 +4434,13 @@ async function runRemoteBrowserMode(
       answerText = turn.answerText;
       answerMarkdown = turn.answerMarkdown;
       answerHtml = turn.answerHtml;
+      recordGleanAnswer({
+        answer: turn.answerMarkdown || turn.answerText,
+        modelRequested: config.desiredModel ?? undefined,
+        modelObserved: modelSelectionEvidence?.resolvedLabel ?? undefined,
+        selectionVerified: modelSelectionEvidence?.verified === true,
+        conversationUrl: lastUrl,
+      });
     }
 
     if (turns.length > 1) {
@@ -3696,7 +4477,7 @@ async function runRemoteBrowserMode(
             chromeTargetId: remoteTargetId ?? undefined,
             tabUrl: lastUrl,
             conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-            promptSubmitted,
+            promptSubmitted: runHadSubmission,
             controllerPid: process.pid,
           },
         }),
@@ -3764,7 +4545,7 @@ async function runRemoteBrowserMode(
       chromeTargetId: remoteTargetId ?? undefined,
       tabUrl: lastUrl,
       conversationId: lastUrl ? extractConversationIdFromUrl(lastUrl) : undefined,
-      promptSubmitted,
+      promptSubmitted: runHadSubmission,
       artifacts: savedArtifacts,
       generatedImages: imageArtifacts.generatedImages,
       savedImages: imageArtifacts.savedImages,
@@ -3809,7 +4590,7 @@ async function runRemoteBrowserMode(
           (liveness.matchedUrl ?? lastUrl)
             ? extractConversationIdFromUrl(liveness.matchedUrl ?? lastUrl ?? "")
             : undefined,
-        promptSubmitted,
+        promptSubmitted: runHadSubmission,
         controllerPid: process.pid,
       },
     });
@@ -3870,7 +4651,6 @@ async function runRemoteBrowserMode(
     logger(`Remote session complete • ${totalSeconds.toFixed(1)}s total`);
   }
 }
-
 export { estimateTokenCount } from "./utils.js";
 export { resolveBrowserConfig, DEFAULT_BROWSER_CONFIG } from "./config.js";
 
@@ -3881,6 +4661,7 @@ export const __test__ = {
   classifyChatGptUiWarningText,
   collectChatGptUiWarnings,
   createAssistantTimeoutError,
+  createBrowserTermination,
   detachKeptChromeProcess,
   formatManualLoginSetupCommand,
   isAssistantResponseTimeoutError,

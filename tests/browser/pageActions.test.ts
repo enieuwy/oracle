@@ -1743,6 +1743,68 @@ describe("uploadAttachmentFile", () => {
       .spyOn(attachmentDataTransfer, "transferAttachmentViaDataTransfer")
       .mockResolvedValue({ fileName: "oracle-browser-smoke.txt", size: 1 });
   });
+  test("logs bounded attachment phase metadata without exposing its path", async () => {
+    const dom = {
+      getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
+      querySelector: vi.fn(),
+    } as unknown as ChromeClient["DOM"];
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({ result: { value: { ok: false, order: [] } } }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(
+      uploadAttachmentFile(
+        { runtime, dom },
+        { path: "/private/secret/report.txt", displayPath: "report.txt", sizeBytes: 12 },
+        logger,
+        { attachmentIndex: 1, totalCount: 5, totalBytes: 42 },
+      ),
+    ).rejects.toThrow(/attachment input/i);
+    expect(logger).toHaveBeenCalledWith("[browser] Attachment upload started: 5 files, 42 B total");
+    expect(logger).not.toHaveBeenCalledWith(expect.stringContaining("/private/secret"));
+  });
+
+  test("opens the generic file action before selecting an upload input", async () => {
+    logger.mockClear();
+    const dispatchMouseEvent = vi.fn().mockResolvedValue(undefined);
+    const input = { dispatchMouseEvent } as unknown as ChromeClient["Input"];
+    const dom = {
+      getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
+      querySelector: vi.fn(),
+    } as unknown as ChromeClient["DOM"];
+    const runtime = {
+      evaluate: vi.fn().mockImplementation(async (params: { expression?: string }) => {
+        const expression = String(params?.expression ?? "");
+        if (expression.includes("composer-plus-btn") && expression.includes("const selectors")) {
+          return { result: { value: { ok: true, x: 10, y: 20 } } };
+        }
+        if (expression.includes("let best = null") && expression.includes("add photos?")) {
+          return { result: { value: { ok: true, x: 30, y: 40 } } };
+        }
+        if (expression.includes("baselineChipCount") && expression.includes("baselineChips")) {
+          return { result: { value: { ok: false, order: [] } } };
+        }
+        return { result: { value: null } };
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(
+      uploadAttachmentFile(
+        { runtime, dom, input },
+        { path: "/private/secret/report.txt", displayPath: "report.txt" },
+        logger,
+      ),
+    ).rejects.toThrow(/attachment input/i);
+
+    expect(dispatchMouseEvent).toHaveBeenCalledWith({
+      type: "mouseReleased",
+      x: 30,
+      y: 40,
+      button: "left",
+      clickCount: 1,
+    });
+    expect(logger).toHaveBeenCalledWith("[browser] Opened ChatGPT file upload action");
+  });
 
   afterEach(() => {
     transferSpy.mockRestore();
@@ -1788,22 +1850,41 @@ describe("uploadAttachmentFile", () => {
     ).rejects.toThrow(/unable to locate.*attachment input/i);
   });
 
-  test("skips upload when attachment already present (ellipsis-aware detection)", async () => {
+  test("recognizes an ellipsis-truncated attachment label through anchored verification, not an early skip", async () => {
     logger.mockClear();
-    let capturedPresenceExpression = "";
+    let capturedAnchorExpression = "";
     const dom = {
-      getDocument: vi.fn(),
+      getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
       querySelector: vi.fn(),
       setFileInputFiles: vi.fn(),
     } as unknown as ChromeClient["DOM"];
     const runtime = {
       evaluate: vi.fn().mockImplementation(async (params: { expression?: string }) => {
         const expr = String(params?.expression ?? "");
-        if (expr.includes("const normalizedExpected") && expr.includes("text.includes('…')")) {
-          capturedPresenceExpression = expr;
-          return { result: { value: { ui: true, input: false } } };
+        if (expr.includes("baselineChipCount") && expr.includes("baselineChips")) {
+          return {
+            result: {
+              value: {
+                ok: true,
+                baselineChipCount: 0,
+                baselineChips: [],
+                baselineUploading: false,
+                order: [0],
+              },
+            },
+          };
         }
-        return { result: { value: { ui: false, input: false } } };
+        if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
+          return { result: { value: { ui: false, input: false } } };
+        }
+        if (expr.includes("normalizedNoExt") && expr.includes("selectors")) {
+          capturedAnchorExpression = expr;
+          return { result: { value: { found: true, text: "settingsstore…swift" } } };
+        }
+        if (expr.includes("attachmentSelectors") && expr.includes("attachment-cards")) {
+          return { result: { value: { found: true } } };
+        }
+        return { result: { value: null } };
       }),
     } as unknown as ChromeClient["Runtime"];
 
@@ -1815,14 +1896,15 @@ describe("uploadAttachmentFile", () => {
       ),
     ).resolves.toBe(true);
 
-    expect(capturedPresenceExpression).toContain("text.includes('…')");
-    expect(capturedPresenceExpression).toContain("text.includes('...')");
-    expect(dom.getDocument).not.toHaveBeenCalled();
     expect(dom.setFileInputFiles).not.toHaveBeenCalled();
-    expect(logger).toHaveBeenCalledWith(expect.stringMatching(/Attachment already present/i));
+    expect(capturedAnchorExpression).toContain("text.includes('…')");
+    expect(capturedAnchorExpression).toContain("text.includes('...')");
+    expect(logger).toHaveBeenCalledWith(
+      expect.stringMatching(/Attachment queued \(UI anchored\)/i),
+    );
   });
 
-  test("skips reupload when file already queued in input", async () => {
+  test("confirms an already-queued attachment via anchored UI verification instead of an early skip", async () => {
     logger.mockClear();
     const dom = {
       getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
@@ -1867,10 +1949,12 @@ describe("uploadAttachmentFile", () => {
     ).resolves.toBe(true);
 
     expect(dom.setFileInputFiles).not.toHaveBeenCalled();
-    expect(logger).toHaveBeenCalledWith(expect.stringMatching(/already queued/i));
+    expect(logger).toHaveBeenCalledWith(
+      expect.stringMatching(/Attachment queued \(UI anchored\)/i),
+    );
   });
 
-  test("skips upload when file count already satisfies expected count", async () => {
+  test("rejects an aggregate file count without a matching UI label, even with expectedCount set", async () => {
     logger.mockClear();
     const dom = {
       getDocument: vi.fn(),
@@ -1906,14 +1990,13 @@ describe("uploadAttachmentFile", () => {
         logger,
         { expectedCount: 1 },
       ),
-    ).resolves.toBe(true);
+    ).rejects.toThrow(/unable to locate/i);
 
-    expect(dom.getDocument).not.toHaveBeenCalled();
+    expect(dom.getDocument).toHaveBeenCalled();
     expect(dom.setFileInputFiles).not.toHaveBeenCalled();
-    expect(logger).toHaveBeenCalledWith(expect.stringMatching(/composer shows 1 file/i));
   });
 
-  test("skips upload when input count already satisfies expected count", async () => {
+  test("rejects an aggregate input count without a matching UI label, even with expectedCount set", async () => {
     logger.mockClear();
     const dom = {
       getDocument: vi.fn(),
@@ -1949,39 +2032,22 @@ describe("uploadAttachmentFile", () => {
         logger,
         { expectedCount: 1 },
       ),
-    ).resolves.toBe(true);
+    ).rejects.toThrow(/unable to locate/i);
 
-    expect(dom.getDocument).not.toHaveBeenCalled();
+    expect(dom.getDocument).toHaveBeenCalled();
     expect(dom.setFileInputFiles).not.toHaveBeenCalled();
-    expect(logger).toHaveBeenCalledWith(expect.stringMatching(/composer shows 1 file/i));
   });
 
-  test("avoids retrying other inputs once upload shows progress", async () => {
+  test("resolves via expectedCount evidence once the composer shows a genuine matching UI chip count", async () => {
     logger.mockClear();
-    let readSignalCalls = 0;
     const dom = {
       getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
-      querySelector: vi.fn().mockResolvedValue({ nodeId: 2 }),
-      setFileInputFiles: vi.fn().mockResolvedValue(undefined),
+      querySelector: vi.fn(),
+      setFileInputFiles: vi.fn(),
     } as unknown as ChromeClient["DOM"];
     const runtime = {
       evaluate: vi.fn().mockImplementation(async (params: { expression?: string }) => {
         const expr = String(params?.expression ?? "");
-        if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
-          readSignalCalls += 1;
-          return {
-            result: {
-              value: {
-                ui: false,
-                input: false,
-                chipCount: 0,
-                inputCount: 0,
-                uploading: readSignalCalls >= 3,
-                chipSignature: "",
-              },
-            },
-          };
-        }
         if (expr.includes("baselineChipCount") && expr.includes("baselineChips")) {
           return {
             result: {
@@ -1990,36 +2056,27 @@ describe("uploadAttachmentFile", () => {
                 baselineChipCount: 0,
                 baselineChips: [],
                 baselineUploading: false,
-                baselineInputCount: 0,
-                order: [0, 1],
+                order: [0],
               },
             },
           };
         }
-        if (
-          expr.includes("chipCount") &&
-          expr.includes("composerText") &&
-          expr.includes("uploading")
-        ) {
+        if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
           return {
             result: {
               value: {
+                ui: true,
+                input: false,
                 chipCount: 1,
-                chips: [],
-                inputNames: ["oracle-browser-smoke.txt"],
-                composerText: "",
-                uploading: true,
+                inputCount: 0,
+                uploading: false,
+                chipSignature: "chip",
+                fileCount: 1,
               },
             },
           };
         }
-        if (expr.includes("attachmentSelectors") && expr.includes("found")) {
-          return { result: { value: { found: true } } };
-        }
-        if (expr.includes("normalizedNoExt") && expr.includes("selectors")) {
-          return { result: { value: { found: true } } };
-        }
-        return { result: { value: null } };
+        return { result: { value: { found: true } } };
       }),
     } as unknown as ChromeClient["Runtime"];
 
@@ -2028,14 +2085,18 @@ describe("uploadAttachmentFile", () => {
         { runtime, dom },
         { path: "/tmp/oracle-browser-smoke.txt", displayPath: "oracle-browser-smoke.txt" },
         logger,
+        { expectedCount: 1 },
       ),
     ).resolves.toBe(true);
 
-    expect(dom.querySelector).toHaveBeenCalledTimes(1);
-    expect(dom.setFileInputFiles).toHaveBeenCalledTimes(1);
+    expect(dom.querySelector).not.toHaveBeenCalled();
+    expect(dom.setFileInputFiles).not.toHaveBeenCalled();
+    expect(logger).toHaveBeenCalledWith(
+      expect.stringMatching(/Attachment queued \(UI anchored\)/i),
+    );
   });
 
-  test("checks for late attachment signals before trying alternate inputs", async () => {
+  test("rejects a soft-signal-only attempt: rising file count, chip count, and upload flags never confirm without a genuine label match", async () => {
     logger.mockClear();
     let readSignalCalls = 0;
     const dom = {
@@ -2048,29 +2109,16 @@ describe("uploadAttachmentFile", () => {
         const expr = String(params?.expression ?? "");
         if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
           readSignalCalls += 1;
-          if (readSignalCalls < 3) {
-            return {
-              result: {
-                value: {
-                  ui: false,
-                  input: false,
-                  chipCount: 0,
-                  inputCount: 0,
-                  uploading: false,
-                  chipSignature: "",
-                },
-              },
-            };
-          }
           return {
             result: {
               value: {
-                ui: false,
+                ui: readSignalCalls >= 5,
                 input: false,
-                chipCount: 1,
+                chipCount: readSignalCalls >= 2 ? 1 : 0,
                 inputCount: 0,
-                uploading: false,
-                chipSignature: "late-chip",
+                uploading: readSignalCalls >= 3,
+                chipSignature: readSignalCalls >= 2 ? "late-chip" : "",
+                fileCount: readSignalCalls >= 4 ? 1 : 0,
               },
             },
           };
@@ -2084,6 +2132,7 @@ describe("uploadAttachmentFile", () => {
                 baselineChips: [],
                 baselineUploading: false,
                 baselineInputCount: 0,
+                baselineFileCount: 0,
                 order: [0, 1],
               },
             },
@@ -2106,11 +2155,11 @@ describe("uploadAttachmentFile", () => {
             },
           };
         }
-        if (expr.includes("normalizedNoExt") && expr.includes("selectors")) {
+        if (expr.includes("attachmentSelectors") && expr.includes("attachment-cards")) {
           return { result: { value: { found: false } } };
         }
-        if (expr.includes("attachmentSelectors") && expr.includes("attachment-cards")) {
-          return { result: { value: { found: true } } };
+        if (expr.includes("normalizedNoExt") && expr.includes("selectors")) {
+          return { result: { value: { found: false } } };
         }
         return { result: { value: null } };
       }),
@@ -2122,19 +2171,19 @@ describe("uploadAttachmentFile", () => {
       { path: "/tmp/oracle-browser-smoke.txt", displayPath: "oracle-browser-smoke.txt" },
       logger,
     );
+    const handledPromise = uploadPromise.catch((error) => error as Error);
     await Promise.resolve();
     await vi.runAllTimersAsync();
-    await expect(uploadPromise).resolves.toBe(true);
+    const error = await handledPromise;
     vi.useRealTimers();
 
-    expect(dom.querySelector).toHaveBeenCalledTimes(1);
-    expect(dom.setFileInputFiles).toHaveBeenCalledTimes(1);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/Attachment did not register/i);
+    expect(dom.setFileInputFiles).toHaveBeenCalled();
   });
 
-  test("defers data transfer fallback when attachment signals appear after setFileInputFiles", async () => {
+  test("resolves via anchored verification once every input candidate has been tried and the composer confirms a genuine label", async () => {
     logger.mockClear();
-    vi.spyOn(attachments, "waitForAttachmentVisible").mockResolvedValue(undefined);
-    let readSignalCalls = 0;
     const dom = {
       getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
       querySelector: vi.fn().mockResolvedValue({ nodeId: 2 }),
@@ -2144,32 +2193,16 @@ describe("uploadAttachmentFile", () => {
       evaluate: vi.fn().mockImplementation(async (params: { expression?: string }) => {
         const expr = String(params?.expression ?? "");
         if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
-          readSignalCalls += 1;
-          if (readSignalCalls === 1) {
-            return {
-              result: {
-                value: {
-                  ui: false,
-                  input: false,
-                  chipCount: 0,
-                  inputCount: 0,
-                  uploading: false,
-                  chipSignature: "",
-                  fileCount: 0,
-                },
-              },
-            };
-          }
           return {
             result: {
               value: {
-                ui: true,
+                ui: false,
                 input: false,
-                chipCount: 1,
-                inputCount: 1,
+                chipCount: 0,
+                inputCount: 0,
                 uploading: false,
-                chipSignature: "chip",
-                fileCount: 1,
+                chipSignature: "",
+                fileCount: 0,
               },
             },
           };
@@ -2197,7 +2230,7 @@ describe("uploadAttachmentFile", () => {
           return {
             result: {
               value: {
-                chipCount: 1,
+                chipCount: 0,
                 chips: [],
                 inputNames: ["oracle-browser-smoke.txt"],
                 composerText: "",
@@ -2216,15 +2249,26 @@ describe("uploadAttachmentFile", () => {
       }),
     } as unknown as ChromeClient["Runtime"];
 
-    await expect(
-      uploadAttachmentFile(
-        { runtime, dom },
-        { path: "/tmp/oracle-browser-smoke.txt", displayPath: "oracle-browser-smoke.txt" },
-        logger,
-      ),
-    ).resolves.toBe(true);
+    vi.useFakeTimers();
+    const uploadPromise = uploadAttachmentFile(
+      { runtime, dom },
+      { path: "/tmp/oracle-browser-smoke.txt", displayPath: "oracle-browser-smoke.txt" },
+      logger,
+    );
+    const handledPromise = uploadPromise.then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+    await Promise.resolve();
+    await vi.runAllTimersAsync();
+    const outcome = await handledPromise;
+    vi.useRealTimers();
 
-    expect(transferSpy).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ ok: true, value: true });
+    expect(dom.setFileInputFiles).toHaveBeenCalled();
+    expect(logger).toHaveBeenCalledWith(
+      expect.stringMatching(/Attachment queued \(UI anchored, file input confirmed\)/i),
+    );
   });
 
   test("clears stale file inputs before trying alternate candidates", async () => {
@@ -2313,100 +2357,15 @@ describe("uploadAttachmentFile", () => {
     expect((error as Error).message).toMatch(/Attachment did not register/i);
     expect(dom.setFileInputFiles).toHaveBeenCalledWith({ nodeId: 2, files: [] });
   });
-
-  test("uses file-count signal to avoid retrying alternate inputs", async () => {
-    logger.mockClear();
-    vi.spyOn(attachments, "waitForAttachmentVisible").mockResolvedValue(undefined);
-    let readSignalCalls = 0;
-    const dom = {
-      getDocument: vi.fn().mockResolvedValue({ root: { nodeId: 1 } }),
-      querySelector: vi.fn().mockResolvedValue({ nodeId: 2 }),
-      setFileInputFiles: vi.fn().mockResolvedValue(undefined),
-    } as unknown as ChromeClient["DOM"];
-    const runtime = {
-      evaluate: vi.fn().mockImplementation(async (params: { expression?: string }) => {
-        const expr = String(params?.expression ?? "");
-        if (expr.includes("const normalizedExpected") && expr.includes("matchesExpected")) {
-          readSignalCalls += 1;
-          return {
-            result: {
-              value: {
-                ui: false,
-                input: false,
-                chipCount: 0,
-                inputCount: 0,
-                uploading: false,
-                chipSignature: "",
-                fileCount: readSignalCalls >= 3 ? 1 : 0,
-              },
-            },
-          };
-        }
-        if (expr.includes("baselineChipCount") && expr.includes("baselineChips")) {
-          return {
-            result: {
-              value: {
-                ok: true,
-                baselineChipCount: 0,
-                baselineChips: [],
-                baselineUploading: false,
-                baselineInputCount: 0,
-                baselineFileCount: 0,
-                order: [0, 1],
-              },
-            },
-          };
-        }
-        if (
-          expr.includes("chipCount") &&
-          expr.includes("composerText") &&
-          expr.includes("uploading")
-        ) {
-          return {
-            result: {
-              value: {
-                chipCount: 0,
-                chips: [],
-                inputNames: [],
-                composerText: "",
-                uploading: false,
-              },
-            },
-          };
-        }
-        if (expr.includes("attachmentSelectors") && expr.includes("attachment-cards")) {
-          return { result: { value: { found: true } } };
-        }
-        if (expr.includes("normalizedNoExt") && expr.includes("selectors")) {
-          return { result: { value: { found: true } } };
-        }
-        return { result: { value: null } };
-      }),
-    } as unknown as ChromeClient["Runtime"];
-
-    vi.useFakeTimers();
-    const uploadPromise = uploadAttachmentFile(
-      { runtime, dom },
-      { path: "/tmp/oracle-browser-smoke.txt", displayPath: "oracle-browser-smoke.txt" },
-      logger,
-    );
-    await Promise.resolve();
-    await vi.runAllTimersAsync();
-    await expect(uploadPromise).resolves.toBe(true);
-    vi.useRealTimers();
-
-    expect(dom.querySelector).toHaveBeenCalledTimes(1);
-    expect(dom.setFileInputFiles).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("waitForAttachmentVisible", () => {
-  test("treats file input name match as a valid visibility signal", async () => {
+  test("resolves once a genuine composer chip carries the expected file name", async () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     const evaluate = vi
       .fn()
-      .mockResolvedValue({ result: { value: { found: true, source: "file-input" } } });
+      .mockResolvedValue({ result: { value: { found: true, source: "attachments" } } });
     const runtime = { evaluate } as unknown as ChromeClient["Runtime"];
 
     await expect(
@@ -2417,9 +2376,125 @@ describe("waitForAttachmentVisible", () => {
       | { expression?: string }
       | undefined;
     const capturedExpression = String(call?.expression ?? "");
-    expect(capturedExpression).toContain("source: 'file-input'");
-    expect(capturedExpression).toContain('input[type="file"]');
-    expect(capturedExpression).toContain("attachments?");
+    expect(capturedExpression).not.toContain("source: 'file-input'");
+    expect(capturedExpression).toContain("source: 'attachments'");
+    expect(capturedExpression).toContain('data-testid*="attachment"');
+  });
+
+  test("rejects without treating a bare aggregate signal as visibility evidence", async () => {
+    vi.restoreAllMocks();
+    vi.useFakeTimers();
+    const evaluate = vi.fn().mockResolvedValue({ result: { value: { found: false } } });
+    const runtime = { evaluate } as unknown as ChromeClient["Runtime"];
+
+    const promise = attachments.waitForAttachmentVisible(
+      runtime,
+      "oracle-browser-smoke.txt",
+      400,
+      logger,
+    );
+    const assertion = expect(promise).rejects.toThrow(/did not appear/i);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await assertion;
+    vi.useRealTimers();
+  });
+  // Mocked Runtime.evaluate above never executes the generated expression, so it cannot
+  // catch a real-browser ReferenceError from an undefined identifier inside it (e.g. a
+  // variable that was renamed/removed but left referenced). Run the expression for real
+  // against a minimal fake DOM to close that gap.
+  class FakeAttachmentNode {
+    parentElement: FakeAttachmentNode | null = null;
+    readonly tagName: string;
+    readonly type: string;
+
+    constructor(
+      tagName: string,
+      private readonly attributes: Record<string, string> = {},
+      private readonly ownText = "",
+    ) {
+      this.tagName = tagName.toUpperCase();
+      this.type = attributes.type ?? "";
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attributes[name] ?? null;
+    }
+
+    get textContent(): string {
+      return this.ownText;
+    }
+
+    getBoundingClientRect() {
+      return { width: 0, height: 0 };
+    }
+
+    closest(): null {
+      return null;
+    }
+  }
+
+  function evaluateAttachmentVisibleExpression(
+    expectedName: string,
+    attachmentNode: FakeAttachmentNode | null,
+  ): { found: boolean; source?: string } {
+    const expression = attachments.buildAttachmentVisibleExpressionForTest(expectedName);
+    const composerRoot = {
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => {
+        if (!attachmentNode) return [];
+        if (selector === '[aria-label*="Remove"],[aria-label*="remove"]') {
+          return /remove/.test(attachmentNode.getAttribute("aria-label")?.toLowerCase() ?? "")
+            ? [attachmentNode]
+            : [];
+        }
+        const expectedTestIdFragment = selector.match(/data-testid\*="([^"]+)"/)?.[1];
+        const testId = attachmentNode.getAttribute("data-testid") ?? "";
+        return expectedTestIdFragment && testId.includes(expectedTestIdFragment)
+          ? [attachmentNode]
+          : [];
+      },
+    };
+    const document = {
+      querySelector: (selector: string) => (selector === "form" ? composerRoot : null),
+      querySelectorAll: () => [],
+      body: composerRoot,
+    };
+    const evaluate = new Function("document", "HTMLElement", `return ${expression};`) as (
+      doc: unknown,
+      HTMLElement: typeof FakeAttachmentNode,
+    ) => { found: boolean; source?: string };
+    return evaluate(document, FakeAttachmentNode);
+  }
+
+  test("real DOM evaluation resolves a labeled attachment chip with no unresolved identifiers", () => {
+    const chip = new FakeAttachmentNode("div", {
+      "data-testid": "attachment-chip",
+      "aria-label": "Remove file 1: oracle-browser-smoke.txt",
+    });
+    expect(evaluateAttachmentVisibleExpression("oracle-browser-smoke.txt", chip)).toEqual({
+      found: true,
+      source: "attachments",
+    });
+  });
+
+  test("real DOM evaluation accepts a current file tile whose filename exists only in Remove aria-label", () => {
+    const removeButton = new FakeAttachmentNode("button", {
+      "aria-label": "Remove file 1: oracle-browser-smoke.txt",
+    });
+    expect(evaluateAttachmentVisibleExpression("oracle-browser-smoke.txt", removeButton)).toEqual({
+      found: true,
+      source: "attachment-cards",
+    });
+  });
+
+  test("real DOM evaluation rejects a chip labeled with an unrelated file name", () => {
+    const chip = new FakeAttachmentNode("div", {
+      "data-testid": "attachment-chip",
+      "aria-label": "Remove file 1: unrelated-report.pdf",
+    });
+    expect(evaluateAttachmentVisibleExpression("oracle-browser-smoke.txt", chip)).toEqual({
+      found: false,
+    });
   });
 });
 
@@ -2442,13 +2517,18 @@ describe("waitForAttachmentCompletion", () => {
     expect(runtime.evaluate).toHaveBeenCalled();
   });
 
-  test("resolves when send button missing but files present", async () => {
+  test("rejects when the send button never appears, even with no filenames to verify", async () => {
     const runtime = {
-      evaluate: vi.fn().mockResolvedValueOnce({
+      evaluate: vi.fn().mockResolvedValue({
         result: { value: { state: "missing", uploading: false, filesAttached: true } },
       }),
     } as unknown as ChromeClient["Runtime"];
-    await expect(waitForAttachmentCompletion(runtime, 200)).resolves.toBeUndefined();
+    vi.useFakeTimers();
+    const promise = waitForAttachmentCompletion(runtime, 200);
+    const assertion = expect(promise).rejects.toThrow(/Attachments did not finish/i);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await assertion;
+    vi.useRealTimers();
   });
 
   test("rejects when timeout reached", async () => {

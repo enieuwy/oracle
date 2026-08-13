@@ -65,6 +65,7 @@ export interface BrowserSessionConfig {
   inlineCookies?: CookieParam[] | null;
   inlineCookiesSource?: string | null;
   headless?: boolean;
+  nonInteractive?: boolean;
   keepBrowser?: boolean;
   hideWindow?: boolean;
   desiredModel?: string | null;

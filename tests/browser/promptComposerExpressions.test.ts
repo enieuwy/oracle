@@ -421,7 +421,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["README.md"], document)).toBe(false);
   });
 
-  test("attachment ready count fallback counts remove affordances inside one wrapper", () => {
+  test("attachment ready check rejects remove affordances with no filename evidence", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-list" }, [
@@ -435,10 +435,12 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(true);
+    // Two Remove affordances alone cannot stand in for two named attachments: without a
+    // filename in either chip's label, readiness cannot be verified per-attachment.
+    expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(false);
   });
 
-  test("attachment ready count fallback accepts generic remove controls under chips", () => {
+  test("attachment ready check rejects a generic remove control with no filename evidence", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -447,10 +449,10 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(true);
+    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(false);
   });
 
-  test("attachment ready count fallback allows mixed visible and hidden chip labels", () => {
+  test("attachment ready check requires filename evidence for every expected file, not just one", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -463,10 +465,12 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(true);
+    // One correctly labeled chip must not let an unlabeled second chip stand in for
+    // "two.txt" — the one-to-one match requires distinct label evidence per file.
+    expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(false);
   });
 
-  test("attachment ready count fallback ignores prompt text extensions", () => {
+  test("attachment ready check rejects an unlabeled chip even alongside unrelated prompt text", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement(
@@ -481,10 +485,10 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(true);
+    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(false);
   });
 
-  test("attachment ready count fallback ignores decimal size text", () => {
+  test("attachment ready check does not mistake decimal size text for filename evidence", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -494,7 +498,7 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(true);
+    expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(false);
   });
 
   test("attachment ready count fallback ignores unrelated remove controls", () => {
@@ -598,7 +602,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["qa-quarterly-report-v1.md"], document)).toBe(true);
   });
 
-  test("attachment ready count fallback allows prefix-only ellipsized labels", () => {
+  test("attachment ready check rejects ambiguous prefix-only ellipsized labels", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -608,7 +612,49 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    expect(evaluateAttachmentReadyExpression(["paper1_plan_v3.md"], document)).toBe(true);
+    // An ellipsis with no visible suffix is ambiguous (could be any "paper1…"-prefixed
+    // name); it must not be accepted as evidence for "paper1_plan_v3.md".
+    expect(evaluateAttachmentReadyExpression(["paper1_plan_v3.md"], document)).toBe(false);
+  });
+
+  test("attachment ready check does not let one nested duplicate tile satisfy two identical expected names", () => {
+    const document = new FakeDocument([
+      new FakeElement("div", { "data-testid": "unified-composer" }, [
+        new FakeElement("div", { role: "group", "aria-label": "duplicate.txt" }, [
+          new FakeElement("span", {}, [], "duplicate.txt"),
+          new FakeElement("button", { "aria-label": "Remove file 1: duplicate.txt" }),
+        ]),
+      ]),
+    ]);
+
+    // A single physical composer tile exposes its filename through both the role=group
+    // wrapper and a nested Remove-file button — two distinct selector matches for one
+    // physical artifact. They must canonicalize to one candidate, so one tile never
+    // satisfies two identically named expected attachments.
+    expect(evaluateAttachmentReadyExpression(["duplicate.txt", "duplicate.txt"], document)).toBe(
+      false,
+    );
+  });
+
+  test("attachment ready check accepts two distinct physical tiles that share a basename", () => {
+    const document = new FakeDocument([
+      new FakeElement("div", { "data-testid": "unified-composer" }, [
+        new FakeElement("div", { role: "group", "aria-label": "duplicate.txt" }, [
+          new FakeElement("span", {}, [], "duplicate.txt"),
+          new FakeElement("button", { "aria-label": "Remove file 1: duplicate.txt" }),
+        ]),
+        new FakeElement("div", { role: "group", "aria-label": "duplicate(1).txt" }, [
+          new FakeElement("span", {}, [], "duplicate(1).txt"),
+          new FakeElement("button", { "aria-label": "Remove file 2: duplicate(1).txt" }),
+        ]),
+      ]),
+    ]);
+
+    // Two genuinely separate physical tiles (ChatGPT renames the second duplicate upload
+    // as "duplicate(1).txt") must still satisfy two identically named expectations.
+    expect(evaluateAttachmentReadyExpression(["duplicate.txt", "duplicate.txt"], document)).toBe(
+      true,
+    );
   });
 
   test("attachment ready check still rejects prompt-only filename matches", () => {

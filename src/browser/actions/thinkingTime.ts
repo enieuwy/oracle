@@ -117,7 +117,14 @@ export async function ensureThinkingTime(
   // Pro is expensive and rate-limited, so a Pro request must never degrade quietly
   // into a cheaper tier. Requesting it explicitly (level "pro") fails closed on its
   // own, independently of the legacy Pro-model + "extended" combination.
+  //
+  // An unattended caller pays for the tier it asked for, so ANY explicitly
+  // requested effort that cannot be applied is the same hazard: a run once
+  // requested Heavy, silently kept Extra High, and still reported success.
+  // ORACLE_GLEAN_STRICT_EFFORT makes every requested level fail closed.
+  const strictRequestedEffort = process.env.ORACLE_GLEAN_STRICT_EFFORT === "1";
   const strictProEffort =
+    strictRequestedEffort ||
     level === "pro" ||
     ((targetModelKind === "pro" || observedModelKind === "pro") && level === "extended");
 

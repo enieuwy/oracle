@@ -15,7 +15,7 @@ const useRealTime = () => {
 };
 
 describe("attachment completion fallbacks", () => {
-  test("waitForAttachmentCompletion resolves when ready file input contains expected name (no UI chip)", async () => {
+  test("rejects a ready file input with no upload acknowledgement", async () => {
     useFakeTime();
 
     const runtime = {
@@ -33,9 +33,10 @@ describe("attachment completion fallbacks", () => {
       }),
     } as unknown as ChromeClient["Runtime"];
 
-    const promise = waitForAttachmentCompletion(runtime, 10_000, ["oracle-attach-verify.txt"]);
+    const promise = waitForAttachmentCompletion(runtime, 800, ["oracle-attach-verify.txt"]);
+    const assertion = expect(promise).rejects.toThrow(/did not finish uploading/i);
     await vi.advanceTimersByTimeAsync(2_000);
-    await expect(promise).resolves.toBeUndefined();
+    await assertion;
     useRealTime();
   });
 
@@ -64,7 +65,7 @@ describe("attachment completion fallbacks", () => {
     useRealTime();
   });
 
-  test("waitForAttachmentCompletion resolves when all ready file input names match", async () => {
+  test("rejects matching file-input names without upload acknowledgement", async () => {
     useFakeTime();
 
     const runtime = {
@@ -82,9 +83,10 @@ describe("attachment completion fallbacks", () => {
       }),
     } as unknown as ChromeClient["Runtime"];
 
-    const promise = waitForAttachmentCompletion(runtime, 10_000, ["a.txt", "b.txt"]);
+    const promise = waitForAttachmentCompletion(runtime, 800, ["a.txt", "b.txt"]);
+    const assertion = expect(promise).rejects.toThrow(/did not finish uploading/i);
     await vi.advanceTimersByTimeAsync(2_000);
-    await expect(promise).resolves.toBeUndefined();
+    await assertion;
     useRealTime();
   });
 
@@ -138,7 +140,7 @@ describe("attachment completion fallbacks", () => {
     useRealTime();
   });
 
-  test("waitForAttachmentCompletion can resolve when send button is missing (input match fallback)", async () => {
+  test("rejects when send button is missing and only file-input evidence is present", async () => {
     useFakeTime();
 
     const runtime = {
@@ -150,14 +152,113 @@ describe("attachment completion fallbacks", () => {
             filesAttached: true,
             attachedNames: [],
             inputNames: ["oracle-attach-verify.txt"],
+            fileCount: 0,
           },
         },
       }),
     } as unknown as ChromeClient["Runtime"];
 
     const promise = waitForAttachmentCompletion(runtime, 10_000, ["oracle-attach-verify.txt"]);
-    await vi.advanceTimersByTimeAsync(2_000);
+    const assertion = expect(promise).rejects.toThrow(/did not finish uploading/i);
+    await vi.advanceTimersByTimeAsync(11_000);
+    await assertion;
+    useRealTime();
+  });
+
+  test("resolves once an explicit attachment label is stable and the composer is ready", async () => {
+    useFakeTime();
+
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            state: "ready",
+            uploading: false,
+            filesAttached: true,
+            attachedNames: ["oracle-attach-verify.txt"],
+            inputNames: [],
+            fileCount: 1,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForAttachmentCompletion(runtime, 5_000, ["oracle-attach-verify.txt"]);
+    await vi.advanceTimersByTimeAsync(3_000);
     await expect(promise).resolves.toBeUndefined();
+    useRealTime();
+  });
+
+  test("uses the containing tile label when a remove button exposes only a generic name", async () => {
+    useFakeTime();
+
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            state: "ready",
+            uploading: false,
+            filesAttached: true,
+            attachedNames: ["remove file", "parent-only-evidence.txt"],
+            inputNames: [],
+            fileCount: 1,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForAttachmentCompletion(runtime, 5_000, ["parent-only-evidence.txt"]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(promise).resolves.toBeUndefined();
+    useRealTime();
+  });
+
+  test("resolves duplicate same-basename files only when two distinct chip nodes are present", async () => {
+    useFakeTime();
+
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            state: "ready",
+            uploading: false,
+            filesAttached: true,
+            attachedNames: ["dup.txt", "dup.txt"],
+            inputNames: [],
+            fileCount: 2,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForAttachmentCompletion(runtime, 5_000, ["dup.txt", "dup.txt"]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(promise).resolves.toBeUndefined();
+    useRealTime();
+  });
+
+  test("rejects duplicate same-basename files when only one chip node matches both", async () => {
+    useFakeTime();
+
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            state: "ready",
+            uploading: false,
+            filesAttached: true,
+            attachedNames: ["dup.txt"],
+            inputNames: [],
+            fileCount: 1,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForAttachmentCompletion(runtime, 800, ["dup.txt", "dup.txt"]);
+    const assertion = expect(promise).rejects.toThrow(/did not finish uploading/i);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await assertion;
     useRealTime();
   });
 
@@ -208,10 +309,50 @@ describe("attachment completion fallbacks", () => {
     await assertion;
     useRealTime();
   });
+  test("waitForAttachmentCompletion emits a bounded heartbeat without DOM arrays", async () => {
+    useFakeTime();
+    const logger = vi.fn();
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            state: "disabled",
+            uploading: true,
+            filesAttached: true,
+            attachedNames: ["redacted.txt"],
+            inputNames: [],
+            fileCount: 1,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForAttachmentCompletion(
+      runtime,
+      16_000,
+      ["redacted.txt", "other.txt"],
+      logger,
+    );
+    // Attach the rejection handler before advancing time: the timeout fires
+    // inside advanceTimersByTimeAsync, and a handler added afterwards leaves the
+    // rejection unhandled for a tick, which vitest reports as a suite error.
+    const rejected = expect(promise).rejects.toThrow(/did not finish uploading/i);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const heartbeat = logger.mock.calls.find(([message]) =>
+      String(message).includes("Waiting for attachment readiness - 15s elapsed"),
+    );
+    expect(heartbeat?.[0]).toMatch(/attached=1; expected=2/);
+    expect(String(heartbeat?.[0])).not.toContain("redacted.txt");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await rejected;
+    useRealTime();
+  });
 });
 
 describe("sent turn attachment verification", () => {
-  test("waitForUserTurnAttachments resolves when last user turn includes filename", async () => {
+  test("rejects when the last user turn only shows the filename as plain text (no distinct attachment node)", async () => {
+    useFakeTime();
+
     const runtime = {
       evaluate: vi.fn().mockResolvedValue({
         result: {
@@ -220,6 +361,29 @@ describe("sent turn attachment verification", () => {
             text: "You said:\noracle-attach-verify.txt\nDocument",
             attrs: [],
             hasAttachmentUi: true,
+            attachmentLabels: [],
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForUserTurnAttachments(runtime, ["oracle-attach-verify.txt"], 600);
+    const assertion = expect(promise).rejects.toThrow(/Attachment was not present/i);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await assertion;
+    useRealTime();
+  });
+
+  test("resolves when the last user turn exposes an explicit attachment label node", async () => {
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "You said:\noracle-attach-verify.txt\nDocument",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: ["oracle-attach-verify.txt"],
           },
         },
       }),
@@ -227,6 +391,125 @@ describe("sent turn attachment verification", () => {
 
     await expect(
       waitForUserTurnAttachments(runtime, ["oracle-attach-verify.txt"], 1000),
+    ).resolves.toBe(true);
+  });
+
+  test("accepts ChatGPT's duplicate suffix on an explicit sent attachment tile", async () => {
+    const expected = "dev__scratch__oracle__.notification-review-context--3eaf5041b5163f48.txt";
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "Act as the final adversarial reviewer",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: [
+              "dev__scratch__oracle__.notification-review-context--3eaf5041b5163f48(1).txt document",
+            ],
+            promptMatches: true,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(waitForUserTurnAttachments(runtime, [expected], 1000)).resolves.toBe(true);
+  });
+
+  test("accepts eight flattened hashed chips with adjacent File affordances", async () => {
+    const expectedNames = Array.from({ length: 8 }, (_, index) => `pr${index + 1}.diff`);
+    const attachmentLabels = expectedNames.map(
+      (name, index) =>
+        `dev__scratch__oracle-upstream-review__${name.replace(".diff", `--${String(index + 1).repeat(16)}.diff`)}File`,
+    );
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "Act as the final adversarial reviewer",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels,
+            promptMatches: true,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(waitForUserTurnAttachments(runtime, expectedNames, 1000)).resolves.toBe(true);
+  });
+
+  test("accepts a sent attachment chip with a middle ellipsis", async () => {
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "Review this attachment",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: ["dev__scratch__oracle-upstream-review__notifica...context.txtFile"],
+            promptMatches: true,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(
+      waitForUserTurnAttachments(runtime, ["notification-review-context.txt"], 1000),
+    ).resolves.toBe(true);
+  });
+
+  test("rejects when one of eight expected flattened chips is missing", async () => {
+    useFakeTime();
+    const expectedNames = Array.from({ length: 8 }, (_, index) => `pr${index + 1}.diff`);
+    const attachmentLabels = expectedNames
+      .slice(0, 7)
+      .map(
+        (name, index) =>
+          `dev__scratch__oracle-upstream-review__${name.replace(".diff", `--${String(index + 1).repeat(16)}.diff`)}File`,
+      );
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "Act as the final adversarial reviewer",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels,
+            promptMatches: true,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForUserTurnAttachments(runtime, expectedNames, 600);
+    const assertion = expect(promise).rejects.toThrow(/Attachment was not present/i);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await assertion;
+    useRealTime();
+  });
+
+  test("accepts a generic remove-button label when the containing tile has the filename", async () => {
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "Review this attachment",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: ["remove file", "parent-only-evidence.txt"],
+            promptMatches: true,
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(
+      waitForUserTurnAttachments(runtime, ["parent-only-evidence.txt"], 1000),
     ).resolves.toBe(true);
   });
 
@@ -275,7 +558,9 @@ describe("sent turn attachment verification", () => {
     useRealTime();
   });
 
-  test("waitForUserTurnAttachments resolves when attachment UI count satisfies expected files (no filename text)", async () => {
+  test("rejects an aggregate attachment-ui count without matching explicit labels", async () => {
+    useFakeTime();
+
     const runtime = {
       evaluate: vi.fn().mockResolvedValue({
         result: {
@@ -285,19 +570,66 @@ describe("sent turn attachment verification", () => {
             attrs: [],
             hasAttachmentUi: true,
             attachmentUiCount: 2,
+            attachmentLabels: [],
             fileCount: 0,
           },
         },
       }),
     } as unknown as ChromeClient["Runtime"];
 
-    await expect(
-      waitForUserTurnAttachments(
-        runtime,
-        ["oracle-attach-verify-a.txt", "oracle-attach-verify-b.txt"],
-        1000,
-      ),
-    ).resolves.toBe(true);
+    const promise = waitForUserTurnAttachments(
+      runtime,
+      ["oracle-attach-verify-a.txt", "oracle-attach-verify-b.txt"],
+      600,
+    );
+    const assertion = expect(promise).rejects.toThrow(/Attachment was not present/i);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await assertion;
+    useRealTime();
+  });
+
+  test("resolves duplicate same-basename files only when two distinct label nodes are present", async () => {
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "You said:\ndup.txt",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: ["dup.txt", "dup.txt"],
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    await expect(waitForUserTurnAttachments(runtime, ["dup.txt", "dup.txt"], 1000)).resolves.toBe(
+      true,
+    );
+  });
+
+  test("rejects duplicate same-basename files when only one label node matches both", async () => {
+    useFakeTime();
+
+    const runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: {
+            ok: true,
+            text: "You said:\ndup.txt",
+            attrs: [],
+            hasAttachmentUi: true,
+            attachmentLabels: ["dup.txt"],
+          },
+        },
+      }),
+    } as unknown as ChromeClient["Runtime"];
+
+    const promise = waitForUserTurnAttachments(runtime, ["dup.txt", "dup.txt"], 600);
+    const assertion = expect(promise).rejects.toThrow(/Attachment was not present/i);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await assertion;
+    useRealTime();
   });
 
   test("waitForUserTurnAttachments ignores turns before the expected baseline", async () => {
@@ -327,7 +659,7 @@ describe("sent turn attachment verification", () => {
     useRealTime();
   });
 
-  test("waitForUserTurnAttachments requires prompt evidence when provided", async () => {
+  test("waitForUserTurnAttachments requires prompt evidence even when the attachment label genuinely matches", async () => {
     useFakeTime();
 
     const runtime = {
@@ -338,6 +670,7 @@ describe("sent turn attachment verification", () => {
             text: "You said: unrelated prompt oracle-attach-verify.txt",
             attrs: [],
             hasAttachmentUi: true,
+            attachmentLabels: ["oracle-attach-verify.txt"],
             promptMatches: false,
           },
         },

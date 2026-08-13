@@ -4,12 +4,302 @@ import {
   clearPromptComposer,
   submitPrompt,
 } from "../../src/browser/actions/promptComposer.js";
+import { BrowserAutomationError } from "../../src/oracle/errors.js";
 import {
   CONVERSATION_TURN_CONTAINER_SELECTOR,
   CONVERSATION_TURN_SELECTOR,
 } from "../../src/browser/constants.js";
+function delayedInsertionRuntime(options: {
+  completionDelayMs: number;
+  beforeCompletion?: () => void;
+}) {
+  let elapsed = 0;
+  class FakeTextArea {
+    value = "";
+    ownerDocument: unknown;
+    getBoundingClientRect() {
+      return { width: 100, height: 20 };
+    }
+    focus() {}
+  }
+  const editor = new FakeTextArea();
+  const replacement = new FakeTextArea();
+  let activeEditor = editor;
+  const document = {
+    querySelector: () => activeEditor,
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    execCommand: () => false,
+  };
+  editor.ownerDocument = document;
+  replacement.ownerDocument = document;
+  const window: Record<string, unknown> = {};
+  const location = { href: "https://chatgpt.com/c/oracle" };
+  const performance = { now: () => elapsed };
+  const delayedSetTimeout = (callback: () => void, delay: number) =>
+    setTimeout(() => {
+      elapsed += delay;
+      callback();
+    }, delay);
+  const run = (expression: string) =>
+    Function(
+      "document",
+      "window",
+      "location",
+      "performance",
+      "setTimeout",
+      "HTMLTextAreaElement",
+      "HTMLInputElement",
+      `return ${expression};`,
+    )(document, window, location, performance, delayedSetTimeout, FakeTextArea, FakeTextArea);
+  let callCount = 0;
+  const runtime = {
+    evaluate: vi.fn(({ expression }: { expression: string }) => {
+      callCount += 1;
+      if (callCount === 2) {
+        return new Promise<{ result: { value: unknown } }>((resolve) => {
+          delayedSetTimeout(() => {
+            options.beforeCompletion?.();
+            resolve({ result: { value: run(expression) } });
+          }, options.completionDelayMs);
+        });
+      }
+      return Promise.resolve({ result: { value: run(expression) } });
+    }),
+  };
+  return {
+    runtime,
+    editor,
+    replacement,
+    location,
+    replaceComposer: () => {
+      activeEditor = replacement;
+    },
+  };
+}
+function submissionStateExpression(node: object) {
+  class FakeTextArea {}
+  class FakeInput {}
+  let currentNode = node;
+  const document = {
+    querySelector: () => currentNode,
+  };
+  const setNode = (nextNode: object) => {
+    currentNode = nextNode;
+  };
+  const evaluate = (expression: string) =>
+    Function(
+      "document",
+      "HTMLTextAreaElement",
+      "HTMLInputElement",
+      `return ${expression};`,
+    )(document, FakeTextArea, FakeInput) as {
+      submissionValue?: string;
+      submissionStateKnown?: boolean;
+    };
+  return { evaluate, FakeTextArea, FakeInput, setNode };
+}
+
+function submissionRuntime(node: object, probe = submissionStateExpression(node)) {
+  const evaluate = vi.fn(async ({ expression }: { expression: string }) => {
+    if (expression.includes("document.readyState")) {
+      return { result: { value: { ready: true, composer: true, fileInput: false } } };
+    }
+    if (expression.includes("focused: true")) {
+      return { result: { value: { focused: true } } };
+    }
+    if (expression.includes("editorText")) {
+      return { result: { value: probe.evaluate(expression) } };
+    }
+    if (expression.includes("button.scrollIntoView")) {
+      return { result: { value: { status: "dom-click" } } };
+    }
+    if (expression.includes("normalizedPrompt")) {
+      return {
+        result: {
+          value: {
+            baseline: 0,
+            turnsCount: 1,
+            userMatched: true,
+            prefixMatched: false,
+            lastMatched: true,
+            hasNewTurn: true,
+            stopVisible: true,
+            assistantVisible: false,
+            composerCleared: true,
+            inConversation: true,
+          },
+        },
+      };
+    }
+    return { result: { value: {} } };
+  });
+  return { runtime: { evaluate }, probe };
+}
 
 describe("promptComposer", () => {
+  test("uses one trusted insert for ordinary prompts", async () => {
+    const evaluate = vi.fn();
+    const insertText = vi.fn().mockResolvedValue(undefined);
+
+    await promptComposer.insertPromptText(
+      { evaluate } as never,
+      { insertText } as never,
+      "ordinary prompt",
+    );
+
+    expect(insertText).toHaveBeenCalledOnce();
+    expect(insertText).toHaveBeenCalledWith({ text: "ordinary prompt" });
+    expect(evaluate).not.toHaveBeenCalled();
+  });
+
+  test("fences a late-resolving insertion so it cannot mutate after its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "a".repeat(69_829);
+      const { runtime, editor } = delayedInsertionRuntime({
+        completionDelayMs: 500,
+      });
+      const promise = promptComposer.insertPromptText(
+        runtime as never,
+        { insertText: vi.fn() } as never,
+        prompt,
+        250,
+      );
+      const assertion = expect(promise).rejects.toMatchObject({
+        name: "BrowserAutomationError",
+        details: { code: "prompt-too-large", timeoutMs: 250 },
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(editor.value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("rejects an insertion when the composer is replaced before completion", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "a".repeat(69_829);
+      const delayed = delayedInsertionRuntime({
+        completionDelayMs: 100,
+      });
+      const promise = promptComposer.insertPromptText(
+        delayed.runtime as never,
+        { insertText: vi.fn() } as never,
+        prompt,
+        250,
+      );
+      const assertion = expect(promise).rejects.toThrow(/stale/i);
+      delayed.replaceComposer();
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+      expect(delayed.editor.value).toBe("");
+      expect(delayed.replacement.value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  test("rejects an insertion when the page navigates before completion", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "a".repeat(69_829);
+      const delayed = delayedInsertionRuntime({ completionDelayMs: 100 });
+      const promise = promptComposer.insertPromptText(
+        delayed.runtime as never,
+        { insertText: vi.fn() } as never,
+        prompt,
+        250,
+      );
+      delayed.location.href = "https://chatgpt.com/c/new";
+      const assertion = expect(promise).rejects.toThrow(/stale/i);
+      await vi.advanceTimersByTimeAsync(100);
+      await assertion;
+      expect(delayed.editor.value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  test("uses one DOM insertion above the CDP 64 KiB boundary", async () => {
+    const prompt = `prompt-start\n${"a".repeat(69_805)}\nprompt-end`;
+    const evaluate = vi.fn().mockResolvedValue({
+      result: { value: { ok: true, length: prompt.length } },
+    });
+    const insertText = vi.fn();
+
+    await promptComposer.insertPromptText({ evaluate } as never, { insertText } as never, prompt);
+
+    expect(evaluate.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const request = evaluate.mock.calls.find(
+      (call) =>
+        typeof call?.[0]?.expression === "string" && call[0].expression.includes("prompt-start"),
+    )?.[0];
+    expect(request?.expression).toContain("prompt-start");
+    expect(request?.expression).toContain("prompt-end");
+  });
+
+  test("fails when a large DOM insertion leaves the editor empty", async () => {
+    const prompt = "a".repeat(69_829);
+    const evaluate = vi.fn().mockResolvedValue({
+      result: { value: { ok: true, length: 0 } },
+    });
+
+    await expect(
+      promptComposer.insertPromptText(
+        { evaluate } as never,
+        { insertText: vi.fn() } as never,
+        prompt,
+      ),
+    ).rejects.toThrow(/Failed to insert large prompt/);
+  });
+
+  test("bounds a stalled large DOM insertion before submission", async () => {
+    vi.useFakeTimers();
+    try {
+      const stalledEvaluation = new ReadableStream<never>().getReader().read();
+      const prompt = "a".repeat(69_829);
+      const promise = promptComposer.insertPromptText(
+        { evaluate: vi.fn(() => stalledEvaluation) } as never,
+        { insertText: vi.fn() } as never,
+        prompt,
+        250,
+      );
+      const assertion = expect(promise).rejects.toMatchObject({
+        name: "BrowserAutomationError",
+        details: {
+          stage: "submit-prompt",
+          code: "prompt-too-large",
+          promptLength: prompt.length,
+          timeoutMs: 250,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("bounds the prompt submission callback wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const promise = promptComposer.withTimeout(
+        new Promise<void>(() => {}),
+        250,
+        "prompt submission callback",
+      );
+      const assertion = expect(promise).rejects.toThrow(
+        /prompt submission callback exceeded its 250ms deadline/i,
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   test("fails composer clearing when stale text remains", async () => {
     const runtime = {
       evaluate: vi.fn().mockResolvedValue({
@@ -235,6 +525,82 @@ describe("promptComposer", () => {
     }
   });
 
+  test("keeps polling when the send button is briefly missing", async () => {
+    // Regression: ChatGPT enables the send control a beat AFTER the attachment chip
+    // renders, so the first poll lands on a disabled button. Aborting on that first
+    // miss consumed the entire deadline in one evaluation and produced a failure no
+    // --browser-attachment-timeout increase could fix.
+    vi.useFakeTimers();
+    try {
+      let sendPolls = 0;
+      const runtime = {
+        evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+          if (expression.includes("dispatchClickSequence")) {
+            sendPolls += 1;
+            if (sendPolls < 4) {
+              return { result: { value: { status: "missing", diag: { rejected: [] } } } };
+            }
+            return { result: { value: { status: "point", x: 10, y: 20 } } };
+          }
+          return { result: { value: true } };
+        }),
+      } as unknown as {
+        evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown>;
+      };
+      const input = { dispatchMouseEvent: vi.fn(async () => undefined) };
+
+      const promise = promptComposer.attemptSendButton(
+        runtime as never,
+        input as never,
+        undefined,
+        ["oracle-attach-verify.txt"],
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      await expect(promise).resolves.toBe(true);
+      expect(sendPolls).toBeGreaterThanOrEqual(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("names the rejected send-button candidates when it gives up", async () => {
+    // A renamed ChatGPT control is only diagnosable if the error carries the DOM it
+    // actually saw; an opaque timeout sends the next operator bisecting their input.
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+          if (expression.includes("dispatchClickSequence")) {
+            return {
+              result: {
+                value: {
+                  status: "missing",
+                  diag: { rejected: [], nearby: [{ testid: "composer-submit-button" }] },
+                },
+              },
+            };
+          }
+          return { result: { value: true } };
+        }),
+      } as unknown as {
+        evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown>;
+      };
+
+      const promise = promptComposer.attemptSendButton(
+        runtime as never,
+        (() => undefined) as never,
+        undefined,
+        ["oracle-attach-verify.txt"],
+      );
+      const assertion = expect(promise).rejects.toThrow(/composer-submit-button/);
+      await vi.advanceTimersByTimeAsync(46_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("only attachment sends get the longer send-button deadline", () => {
     expect(promptComposer.sendButtonTimeoutMs()).toBe(20_000);
     expect(promptComposer.sendButtonTimeoutMs([])).toBe(20_000);
@@ -243,7 +609,7 @@ describe("promptComposer", () => {
   });
 
   test("marks prompt submitted before commit verification finishes", async () => {
-    const onPromptSubmitted = vi.fn();
+    const onSubmissionAttempted = vi.fn();
     const runtime = {
       evaluate: vi.fn(async ({ expression }: { expression: string }) => {
         if (expression.includes("document.readyState")) {
@@ -254,11 +620,19 @@ describe("promptComposer", () => {
         }
         if (expression.includes("editorText")) {
           return {
-            result: { value: { editorText: "hello", fallbackValue: "", activeValue: "hello" } },
+            result: {
+              value: {
+                editorText: "hello",
+                fallbackValue: "",
+                activeValue: "hello",
+                submissionValue: "hello",
+                submissionStateKnown: true,
+              },
+            },
           };
         }
         if (expression.includes("button.scrollIntoView")) {
-          return { result: { value: { status: "clicked" } } };
+          return { result: { value: { status: "dom-click" } } };
         }
         return {
           result: {
@@ -286,13 +660,324 @@ describe("promptComposer", () => {
         runtime: runtime as never,
         input: input as never,
         baselineTurns: 0,
-        onPromptSubmitted,
+        onSubmissionAttempted,
       },
       "hello",
       logger as never,
     );
 
-    expect(onPromptSubmitted).toHaveBeenCalledTimes(1);
+    expect(onSubmissionAttempted).toHaveBeenCalledTimes(1);
+  });
+
+  test("verifies a ProseMirror-backed insertion from the EditorView document", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "hello from the ProseMirror editor";
+      const pmDoc = {
+        content: { size: prompt.length },
+        textBetween: vi.fn((_from: number, _to: number, separator: string) => {
+          expect(separator).toBe("\n");
+          return prompt;
+        }),
+      };
+      const composer = {
+        innerText: prompt,
+        textContent: prompt,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+        pmViewDesc: { node: pmDoc },
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(1);
+      expect(pmDoc.textBetween).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("round-trips a Markdown prompt through real ProseMirror block behavior", async () => {
+    vi.useFakeTimers();
+    try {
+      // Measured on ChatGPT, Chrome 151: a blank line becomes its own EMPTY block, so the
+      // separator is emitted between every pair of blocks. With '\n' the readback is
+      // byte-identical to the original; '\n\n' would double every blank line.
+      const prompt = "first paragraph\n\nsecond paragraph\nthird line  ";
+      const blocks = ["first paragraph", "", "second paragraph", "third line  "];
+      const pmDoc = {
+        content: { size: prompt.length },
+        textBetween: vi.fn((_from: number, _to: number, separator: string) =>
+          blocks.join(separator),
+        ),
+      };
+      const composer = {
+        innerText: prompt,
+        textContent: prompt,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+        pmViewDesc: { node: pmDoc },
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(1);
+      expect(pmDoc.textBetween).toHaveBeenCalledWith(0, prompt.length, "\n");
+      expect(blocks.join("\n")).toBe(prompt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reads submission state from a composer exposing only pmViewDesc.node", async () => {
+    vi.useFakeTimers();
+    try {
+      // Regression for the live failure: the composer div's only own key is pmViewDesc,
+      // pmViewDesc.view is absent, and React keys live on the parent carrying no text.
+      // Reading through view or __reactProps$ therefore reported no framework state at all
+      // and rejected every submission pre-submit.
+      const prompt = "alpha line one.\n\nbeta line two.";
+      const blocks = ["alpha line one.", "", "beta line two."];
+      const pmDoc = {
+        type: { name: "doc" },
+        content: { size: prompt.length },
+        textBetween: vi.fn((_from: number, _to: number, separator: string) =>
+          blocks.join(separator),
+        ),
+      };
+      const composer = {
+        innerText: prompt,
+        textContent: prompt,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+        pmViewDesc: {
+          parent: {},
+          children: [],
+          dom: {},
+          contentDOM: {},
+          dirty: 0,
+          node: pmDoc,
+          outerDeco: [],
+          innerDeco: {},
+          nodeDOM: {},
+        },
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(1);
+      expect(pmDoc.textBetween).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("verifies a Markdown prompt whose syntax the composer consumes into nodes and marks", async () => {
+    vi.useFakeTimers();
+    try {
+      // Measured live: ChatGPT applies Markdown input rules, so '## H' becomes a heading
+      // block holding 'H', '- x' a list item holding 'x', '**b**' a paragraph carrying a
+      // strong mark, and backticks a code mark. Pasting text/plain is parsed identically,
+      // so no insertion path preserves the literal source. Only the projection can match.
+      const prompt = [
+        "## Heading here",
+        "",
+        "- bullet one",
+        "1. numbered one",
+        "**bold** text and code `x` here",
+      ].join("\n");
+      const readBack = [
+        "Heading here",
+        "",
+        "bullet one",
+        "numbered one",
+        "bold text and code x here",
+      ].join("\n");
+      const pmDoc = {
+        content: { size: readBack.length },
+        textBetween: vi.fn(() => readBack),
+      };
+      const composer = {
+        innerText: readBack,
+        textContent: readBack,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+        pmViewDesc: { node: pmDoc },
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reports a bounded divergence window when the composer truncates the prompt", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "## Alpha section\n\n- keep this line\n- and this trailing content";
+      const readBack = "Alpha section\n\nkeep this line";
+      const pmDoc = {
+        content: { size: readBack.length },
+        textBetween: vi.fn(() => readBack),
+      };
+      const composer = {
+        innerText: readBack,
+        textContent: readBack,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+        pmViewDesc: { node: pmDoc },
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+      const assertion = expect(promise).rejects.toMatchObject({
+        name: "BrowserAutomationError",
+        details: {
+          code: "prompt-state-mismatch",
+          expectedExcerpt: expect.stringContaining("andthistrailingcontent"),
+          observedExcerpt: expect.any(String),
+          divergenceIndex: expect.any(Number),
+        },
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("accepts a native composer value as trusted submission state", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "native composer prompt";
+      const probe = submissionStateExpression({});
+      const composer = Object.assign(new probe.FakeTextArea(), {
+        value: prompt,
+        innerText: "stale DOM text",
+        textContent: "stale DOM text",
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+      });
+      probe.setNode(composer);
+      const { runtime } = submissionRuntime(composer, probe);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("rejects a DOM-text-only composer without framework submission state", async () => {
+    vi.useFakeTimers();
+    try {
+      const prompt = "DOM text only";
+      const composer = {
+        textContent: prompt,
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+      const assertion = expect(promise).rejects.toMatchObject({
+        name: "BrowserAutomationError",
+        details: { code: "prompt-state-unknown" },
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("verifies a multi-paragraph prompt read back with blank-line block separators", async () => {
+    vi.useFakeTimers();
+    try {
+      // Regression: ProseMirror reports one block per line and rejoins them with the
+      // separator the reader asks for, so a faithful insertion reads back with doubled
+      // newlines. Strict equality rejected every multi-paragraph prompt pre-submit.
+      const prompt = "First paragraph.\nSecond line.\n\nThird paragraph.";
+      const readBack = "First paragraph.\n\nSecond line.\n\nThird paragraph.";
+      const composer = {
+        textContent: readBack,
+        pmViewDesc: {
+          node: {
+            content: { size: readBack.length },
+            textBetween: () => readBack,
+          },
+        },
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        prompt,
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("rejects a composer holding genuinely different text", async () => {
+    vi.useFakeTimers();
+    try {
+      const readBack = "Something else entirely.";
+      const composer = {
+        textContent: readBack,
+        pmViewDesc: {
+          node: {
+            content: { size: readBack.length },
+            textBetween: () => readBack,
+          },
+        },
+        getBoundingClientRect: () => ({ width: 100, height: 20 }),
+      };
+      const { runtime } = submissionRuntime(composer);
+      const promise = submitPrompt(
+        { runtime: runtime as never, input: { insertText: vi.fn() } as never, baselineTurns: 0 },
+        "The prompt we actually inserted.",
+        Object.assign(vi.fn(), { verbose: false }) as never,
+      );
+      const assertion = expect(promise).rejects.toMatchObject({
+        name: "BrowserAutomationError",
+        details: { code: "prompt-state-mismatch" },
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("waits for a delayed trusted click without issuing a second send", async () => {
@@ -323,5 +1008,170 @@ describe("promptComposer", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("irreversible-send boundary", () => {
+    const readyRuntimeExpressions = (
+      status: unknown,
+      onClickExpression?: (expression: string) => unknown,
+    ) =>
+      vi.fn(async ({ expression }: { expression: string }) => {
+        if (expression.includes("document.readyState")) {
+          return { result: { value: { ready: true, composer: true, fileInput: false } } };
+        }
+        if (expression.includes("focused: true")) {
+          return { result: { value: { focused: true } } };
+        }
+        if (expression.includes("editorText")) {
+          return {
+            result: {
+              value: {
+                editorText: "hello",
+                fallbackValue: "",
+                activeValue: "hello",
+                submissionValue: "hello",
+                submissionStateKnown: true,
+              },
+            },
+          };
+        }
+        if (onClickExpression && expression.includes("el.click()")) {
+          return onClickExpression(expression);
+        }
+        if (expression.includes("button.scrollIntoView")) {
+          return { result: { value: status } };
+        }
+        return { result: { value: {} } };
+      });
+    test("does not verify a DOM-only match without framework submission state", async () => {
+      vi.useFakeTimers();
+      try {
+        const runtime = {
+          evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+            if (expression.includes("document.readyState")) {
+              return { result: { value: { ready: true, composer: true, fileInput: false } } };
+            }
+            if (expression.includes("focused: true")) {
+              return { result: { value: { focused: true } } };
+            }
+            if (expression.includes("editorText")) {
+              return {
+                result: {
+                  value: {
+                    editorText: "hello",
+                    fallbackValue: "",
+                    activeValue: "hello",
+                    submissionValue: "",
+                    submissionStateKnown: false,
+                  },
+                },
+              };
+            }
+            return { result: { value: {} } };
+          }),
+        };
+        const promise = submitPrompt(
+          { runtime: runtime as never, input: { insertText: vi.fn() } as never },
+          "hello",
+          Object.assign(vi.fn(), { verbose: false }) as never,
+        );
+        const assertion = expect(promise).rejects.toMatchObject({
+          name: "BrowserAutomationError",
+          details: { code: "prompt-state-unknown" },
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        await assertion;
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("persists submission state once before a trusted click; a failed click is delivery-uncertain with no retry", async () => {
+      const onSubmissionAttempted = vi.fn();
+      const runtime = { evaluate: readyRuntimeExpressions({ status: "point", x: 10, y: 20 }) };
+      const dispatchMouseEvent = vi.fn(async ({ type }: { type: string }) => {
+        if (type === "mousePressed") {
+          throw new Error("connection reset");
+        }
+      });
+      const input = { insertText: vi.fn(), dispatchKeyEvent: vi.fn(), dispatchMouseEvent };
+      const logger = Object.assign(vi.fn(), { verbose: false });
+
+      const error: unknown = await submitPrompt(
+        { runtime: runtime as never, input: input as never, onSubmissionAttempted },
+        "hello",
+        logger as never,
+      ).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(BrowserAutomationError);
+      expect((error as BrowserAutomationError).details).toMatchObject({
+        stage: "submit-prompt",
+        code: "delivery-uncertain",
+      });
+      expect(onSubmissionAttempted).toHaveBeenCalledTimes(1);
+      // mouseMoved + the rejected mousePressed only: no retried click, no mouseReleased.
+      expect(dispatchMouseEvent).toHaveBeenCalledTimes(2);
+      expect(input.dispatchKeyEvent).not.toHaveBeenCalled();
+    });
+
+    test("persists submission state once before a DOM click; a failed click is delivery-uncertain with no retry", async () => {
+      const onSubmissionAttempted = vi.fn();
+      let domClickAttempts = 0;
+      const runtime = {
+        evaluate: readyRuntimeExpressions({ status: "dom-click" }, () => {
+          domClickAttempts += 1;
+          throw new Error("renderer crashed");
+        }),
+      };
+      const input = { insertText: vi.fn(), dispatchKeyEvent: vi.fn() };
+      const logger = Object.assign(vi.fn(), { verbose: false });
+
+      const error: unknown = await submitPrompt(
+        { runtime: runtime as never, input: input as never, onSubmissionAttempted },
+        "hello",
+        logger as never,
+      ).catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(BrowserAutomationError);
+      expect((error as BrowserAutomationError).details).toMatchObject({
+        stage: "submit-prompt",
+        code: "delivery-uncertain",
+      });
+      expect(onSubmissionAttempted).toHaveBeenCalledTimes(1);
+      expect(domClickAttempts).toBe(1);
+      expect(input.dispatchKeyEvent).not.toHaveBeenCalled();
+    });
+
+    test("persists submission state once before the Enter fallback; a failed keyDown is delivery-uncertain with no retry", async () => {
+      vi.useFakeTimers();
+      try {
+        const onSubmissionAttempted = vi.fn();
+        const runtime = {
+          evaluate: readyRuntimeExpressions({ status: "missing", diag: { rejected: [] } }),
+        };
+        const dispatchKeyEvent = vi.fn(async ({ type }: { type: string }) => {
+          if (type === "keyDown") {
+            throw new Error("socket closed");
+          }
+        });
+        const input = { insertText: vi.fn(), dispatchKeyEvent };
+        const logger = Object.assign(vi.fn(), { verbose: false });
+
+        const promise = submitPrompt(
+          { runtime: runtime as never, input: input as never, onSubmissionAttempted },
+          "hello",
+          logger as never,
+        );
+        const assertion = expect(promise).rejects.toThrow(/delivery is uncertain/i);
+        await vi.advanceTimersByTimeAsync(22_000);
+        await assertion;
+
+        expect(onSubmissionAttempted).toHaveBeenCalledTimes(1);
+        // Only the failing keyDown: no keyUp, and no second Enter attempt.
+        expect(dispatchKeyEvent).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

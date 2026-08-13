@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { ChromeClient, BrowserAttachment } from "../types.js";
+import type { ChromeClient, BrowserAttachment, BrowserLogger } from "../types.js";
 
 const MAX_DATA_TRANSFER_BYTES = 20 * 1024 * 1024;
 
@@ -8,6 +8,11 @@ export async function transferAttachmentViaDataTransfer(
   runtime: ChromeClient["Runtime"],
   attachment: BrowserAttachment,
   selector: string,
+  options?: {
+    logger?: BrowserLogger;
+    attachmentIndex?: number;
+    totalCount?: number;
+  },
 ): Promise<{ fileName: string; size: number }> {
   const fileContent = await readFile(attachment.path);
   if (fileContent.length > MAX_DATA_TRANSFER_BYTES) {
@@ -18,6 +23,15 @@ export async function transferAttachmentViaDataTransfer(
 
   const base64Content = fileContent.toString("base64");
   const fileName = path.basename(attachment.path);
+  const index =
+    typeof options?.attachmentIndex === "number" && Number.isFinite(options.attachmentIndex)
+      ? Math.max(1, Math.floor(options.attachmentIndex))
+      : 1;
+  const total =
+    typeof options?.totalCount === "number" && Number.isFinite(options.totalCount)
+      ? Math.max(index, Math.floor(options.totalCount))
+      : index;
+  options?.logger?.(`[browser] Attaching ${index}/${total}: ${fileName} (${fileContent.length} B)`);
   const mimeType = guessMimeType(fileName);
 
   const expression = `(() => {
