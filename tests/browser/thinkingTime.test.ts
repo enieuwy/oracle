@@ -2934,7 +2934,12 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
     };
   }
 
-  function run(documentStub: unknown, level: string, model: string | null = "gpt-5.6-sol") {
+  function run(
+    documentStub: unknown,
+    level: string,
+    model: string | null = "gpt-5.6-sol",
+    requirePillAttestation = false,
+  ) {
     let now = 0;
     const performanceStub = {
       now: () => {
@@ -2952,7 +2957,7 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
       "MouseEvent",
       "HTMLElement",
       "KeyboardEvent",
-      `return ${buildThinkingTimeExpressionForTest(level as ThinkingTimeLevel, model)};`,
+      `return ${buildThinkingTimeExpressionForTest(level as ThinkingTimeLevel, model, requirePillAttestation)};`,
     ) as (...args: unknown[]) => Promise<{ status: string; label: string | null }>;
     return evaluate(
       documentStub,
@@ -3180,6 +3185,36 @@ describe("unified Intelligence picker with Advanced -> Effort submenu", () => {
     option.setAttribute("data-state", "unchecked");
     return { dom, option };
   }
+
+  it("refuses a row that claims to be checked while the pill names another tier", async () => {
+    // Reproduces a live failure seen 1 run in 6: the probe reported Pro as already
+    // selected (and, in another run, as switched) while the composer pill read Extra
+    // High, and the run then submitted at Extra High. The row is only a claim; the
+    // pill is what the submission uses, so a pill naming a different known tier
+    // means the selection never took.
+    const dom = buildDom("Extra High");
+    const option = dom.tierRows[4]!;
+    option.setAttribute("data-state", "checked");
+    option.setAttribute("aria-checked", "true");
+    const result = (await run(dom.documentStub, "pro", "gpt-5.5-pro", true)) as DisabledProbeResult;
+    expect(result.status).toBe("selection-unverified");
+  });
+
+  it("still accepts a checked row when the pill names the requested tier", async () => {
+    // The guard must not fire on the honest case, or every real selection would
+    // start failing closed.
+    const dom = buildDom("Extra High");
+    const option = dom.tierRows[3]!;
+    option.setAttribute("data-state", "checked");
+    option.setAttribute("aria-checked", "true");
+    const result = (await run(
+      dom.documentStub,
+      "extra-high",
+      "gpt-5.5-pro",
+      true,
+    )) as DisabledProbeResult;
+    expect(["already-selected", "switched"]).toContain(result.status);
+  });
 
   type PickerDomStub = {
     documentStub: {

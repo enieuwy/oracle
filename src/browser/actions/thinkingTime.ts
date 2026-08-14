@@ -15,8 +15,23 @@ import { BrowserAutomationError } from "../../oracle/errors.js";
 type ThinkingTimePickerDiagnostic = Record<string, unknown>;
 
 type ThinkingTimeOutcome = (
-  | { status: "already-selected"; label?: string | null }
-  | { status: "switched"; label?: string | null }
+// A claimed success carries evidence too when the caller demanded attestation:
+// "already selected" is the one answer that can silently cost a request at the
+// wrong tier, and it used to be unfalsifiable after the fact.
+| {
+      status: "already-selected";
+      label?: string | null;
+      diagnostic?: ThinkingTimePickerDiagnostic;
+      matched?: unknown;
+      pillLabel?: string | null;
+    }
+  | {
+      status: "switched";
+      label?: string | null;
+      diagnostic?: ThinkingTimePickerDiagnostic;
+      matched?: unknown;
+      pillLabel?: string | null;
+    }
   | {
       status: "option-disabled";
       label?: string | null;
@@ -132,10 +147,8 @@ export async function ensureThinkingTime(
   logger: BrowserLogger,
   desiredModel?: string | null,
 ) {
-  const result = await evaluateThinkingTimeSelection(Runtime, level, desiredModel);
   const capitalizedLevel = level.charAt(0).toUpperCase() + level.slice(1);
   const targetModelKind = inferThinkingTargetModelKind(desiredModel);
-  const observedModelKind = result && "modelKind" in result ? result.modelKind : null;
   // Pro is expensive and rate-limited, so a Pro request must never degrade quietly
   // into a cheaper tier. Requesting it explicitly (level "pro") fails closed on its
   // own, independently of the legacy Pro-model + "extended" combination.
@@ -145,11 +158,21 @@ export async function ensureThinkingTime(
   // requested Heavy, silently kept Extra High, and still reported success.
   // ORACLE_GLEAN_STRICT_EFFORT makes every requested level fail closed.
   const strictRequestedEffort = process.env.ORACLE_GLEAN_STRICT_EFFORT === "1";
-  const strictProEffort =
-    strictRequestedEffort ||
-    level === "pro" ||
-    ((targetModelKind === "pro" || observedModelKind === "pro") && level === "extended");
   const effortProbeOnly = process.env.ORACLE_GLEAN_EFFORT_PROBE === "1";
+  // Decided before the probe runs, because the page needs to know whether a
+  // contradicting composer pill should veto a row that claims to be checked. It
+  // therefore cannot depend on the model kind the probe itself observes.
+  const requirePillAttestation =
+    strictRequestedEffort || level === "pro" || (targetModelKind === "pro" && level === "extended");
+  const result = await evaluateThinkingTimeSelection(
+    Runtime,
+    level,
+    desiredModel,
+    requirePillAttestation,
+  );
+  const observedModelKind = result && "modelKind" in result ? result.modelKind : null;
+  const strictProEffort =
+    requirePillAttestation || (observedModelKind === "pro" && level === "extended");
 
   // A claimed success is the one outcome that used to leave no evidence, and it is
   // the outcome that can silently cost a request at the wrong tier. Under strict
@@ -301,9 +324,10 @@ async function evaluateThinkingTimeSelection(
   Runtime: ChromeClient["Runtime"],
   level: ThinkingTimeLevel,
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): Promise<ThinkingTimeOutcome | undefined> {
   const outcome = await Runtime.evaluate({
-    expression: buildThinkingTimeExpression(level, desiredModel),
+    expression: buildThinkingTimeExpression(level, desiredModel, requirePillAttestation),
     awaitPromise: true,
     returnByValue: true,
   });
@@ -314,6 +338,7 @@ async function evaluateThinkingTimeSelection(
 function buildThinkingTimeExpression(
   level: ThinkingTimeLevel,
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): string {
   const menuContainerLiteral = JSON.stringify(MENU_CONTAINER_SELECTOR);
   const menuItemLiteral = JSON.stringify(MENU_ITEM_SELECTOR);
@@ -323,6 +348,7 @@ function buildThinkingTimeExpression(
   const targetIsGpt56ModelLiteral = JSON.stringify(
     /(?:^|[^0-9])5[._ -]6(?:[^0-9]|$)/i.test(desiredModel ?? ""),
   );
+  const requirePillAttestationLiteral = JSON.stringify(requirePillAttestation);
 
   return `(async () => {
     ${buildClickDispatcher()}
@@ -333,6 +359,11 @@ function buildThinkingTimeExpression(
     const TARGET_LEVEL = ${targetLevelLiteral};
     const TARGET_MODEL_KIND = ${targetModelKindLiteral};
     const TARGET_IS_GPT56_MODEL = ${targetIsGpt56ModelLiteral};
+    // Strict callers refuse to submit at the wrong tier, so for them a row that
+    // claims to be checked is not enough when the composer pill still names another
+    // known tier. Permissive callers keep the older row-only rule, because a pill
+    // can also simply lag behind a real selection.
+    const REQUIRE_PILL_ATTESTATION = ${requirePillAttestationLiteral};
 
     // Multilingual matchers: English level token + observed German/Japanese/Chinese variants.
     const LEVEL_TOKENS = {
@@ -907,17 +938,50 @@ function buildThinkingTimeExpression(
         await closeMenusAfterTooltip();
         return result;
       }
-      if (optionIsSelected(option)) {
+      // A row that claims to be checked is not proof on its own. The composer pill
+      // is what the submission actually uses, so when it names a DIFFERENT known
+      // tier the click did not take, whatever the row says. A live run reported
+      // "switched to Pro" against an Extra High pill and then submitted at Extra
+      // High, which is the exact failure strict effort exists to prevent. A pill
+      // that names a model rather than a tier is no evidence either way and is left
+      // alone, so a Pro Extended user is not moved down.
+      const attestationPillLabel = () => {
+        const button = freshComposerTrigger(trigger) || findModelButton();
+        return normalize(
+          (button?.getAttribute?.('aria-label') ?? '') + ' ' + (button?.textContent ?? ''),
+        );
+      };
+      const pillContradictsTarget = () => {
+        if (!REQUIRE_PILL_ATTESTATION) return false;
+        const label = attestationPillLabel();
+        if (!label || matchesLevel(label)) return false;
+        return matchesAnyEffortLevel(label);
+      };
+      // A claimed success must be falsifiable after the fact, so when the caller
+      // demanded attestation it carries the node that was believed selected and the
+      // pill that was believed to agree.
+      const success = (status, label) =>
+        REQUIRE_PILL_ATTESTATION
+          ? {
+              status,
+              label,
+              modelKind: triggerModelKind,
+              matched: describeNode(option),
+              pillLabel: attestationPillLabel(),
+              diagnostic: collectPickerDiagnostic(),
+            }
+          : { status, label };
+      if (optionIsSelected(option) && !pillContradictsTarget()) {
         closeOpenMenus();
-        return { status: 'already-selected', label };
+        return success('already-selected', label);
       }
 
       dispatchClickSequence(option);
       await sleep(STEP_WAIT_MS);
       const refreshed = findOption();
-      if (refreshed && optionIsSelected(refreshed)) {
+      if (refreshed && optionIsSelected(refreshed) && !pillContradictsTarget()) {
         closeOpenMenus();
-        return { status: 'switched', label: refreshed.textContent?.trim?.() || label };
+        return success('switched', refreshed.textContent?.trim?.() || label);
       }
       if (currentEffortPillMatchesTarget(trigger, triggerModelKind)) {
         closeOpenMenus();
@@ -932,9 +996,9 @@ function buildThinkingTimeExpression(
       const deadline = performance.now() + 2000;
       while (performance.now() < deadline) {
         const selected = findOption();
-        if (selected && optionIsSelected(selected)) {
+        if (selected && optionIsSelected(selected) && !pillContradictsTarget()) {
           closeOpenMenus();
-          return { status: 'switched', label: selected.textContent?.trim?.() || label };
+          return success('switched', selected.textContent?.trim?.() || label);
         }
         if (currentEffortPillMatchesTarget(trigger, triggerModelKind)) {
           closeOpenMenus();
@@ -1430,8 +1494,9 @@ function buildThinkingTimeExpression(
 export function buildThinkingTimeExpressionForTest(
   level: ThinkingTimeLevel = "extended",
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): string {
-  return buildThinkingTimeExpression(level, desiredModel);
+  return buildThinkingTimeExpression(level, desiredModel, requirePillAttestation);
 }
 
 function inferThinkingTargetModelKind(
