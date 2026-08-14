@@ -11,6 +11,7 @@ export type GleanFailureClass =
   | "cloudflare_challenge"
   | "dom_changed"
   | "model_selection_failed"
+  | "tier_limited"
   | "response_timeout"
   | "invalid_response"
   | "rate_limited"
@@ -46,6 +47,11 @@ export type GleanResultEnvelope = {
   // with a bare class. Without it an upstream refusal is indistinguishable from
   // a malformed payload and callers bisect their own input for nothing.
   detail?: string;
+  // These additive fields preserve the effort tier requested by the run and
+  // the verbatim upstream reason it was unavailable, so callers can remember
+  // the wait without re-deriving it from prose.
+  effort_requested?: string;
+  effort_notice?: string;
 };
 
 const EXIT_CODES: Record<GleanFailureClass, number> = {
@@ -59,7 +65,13 @@ const EXIT_CODES: Record<GleanFailureClass, number> = {
   rate_limited: 20,
   browser_busy: 21,
   delivery_uncertain: 17,
+  tier_limited: 22,
 };
+
+export function isThinkingTierUnavailable(error: unknown): boolean {
+  // Duck-typing avoids a browser-layer import and survives bundling boundaries.
+  return error instanceof Error && error.name === "ThinkingTierUnavailableError";
+}
 
 type GleanResultState = {
   writer?: GleanResultWriter;
@@ -467,12 +479,28 @@ export class GleanResultWriter {
     // cannot tell an upstream refusal from a broken payload, which is exactly
     // the confusion that made a real session bisect its own input for nothing.
     const raw = scrub(error instanceof Error ? error.message : String(error));
+    const tierError =
+      failure === "tier_limited" && isThinkingTierUnavailable(error)
+        ? (error as Error & { requestedLevel?: unknown; notice?: unknown })
+        : undefined;
+    const tierFields =
+      tierError === undefined
+        ? {}
+        : {
+            ...(typeof tierError.requestedLevel === "string"
+              ? { effort_requested: scrub(tierError.requestedLevel).slice(0, 300) }
+              : {}),
+            ...(typeof tierError.notice === "string"
+              ? { effort_notice: scrub(tierError.notice).slice(0, 300) }
+              : {}),
+          };
     this.envelope = {
       ...this.envelope,
       status: "failed",
       failure_class: failure,
       submitted: effectiveSubmitted,
       detail: raw.slice(0, 300),
+      ...tierFields,
       ended_at: new Date().toISOString(),
     };
     activeState.envelope = this.envelope;
@@ -556,6 +584,9 @@ function scrub(value: string): string {
 
 export function classifyGleanFailure(error: unknown, submitted = false): GleanFailureClass {
   if (submitted) return "delivery_uncertain";
+  // The named tier error must win before message heuristics: its message says
+  // "Thinking time", which would otherwise be swallowed as model_selection_failed.
+  if (isThinkingTierUnavailable(error)) return "tier_limited";
   const message = scrub(error instanceof Error ? error.message : String(error)).toLowerCase();
   // Upstream REFUSALS are not malformed payloads. A rate limit, quota block, or
   // capacity refusal means "back off and retry later"; conflating it with

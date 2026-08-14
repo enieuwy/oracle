@@ -333,6 +333,70 @@ describe("glean run deadline", () => {
     expect(failure).toBe("auth_expired");
     expect(gleanExitCode(failure)).toBe(10);
   });
+
+  test("maps an unavailable thinking tier to exit 22", () => {
+    const error = Object.assign(
+      new Error(
+        "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro.",
+      ),
+      {
+        name: "ThinkingTierUnavailableError",
+        requestedLevel: "pro",
+        notice: "Limit reached. Try again after Aug 16, 2026.",
+      },
+    );
+    const failure = classifyGleanFailure(error);
+    expect(failure).toBe("tier_limited");
+    expect(gleanExitCode(failure)).toBe(22);
+  });
+
+  test("keeps an unverified picker message in model_selection_failed", () => {
+    expect(
+      classifyGleanFailure(
+        new Error("Thinking time: selection unverified after picker verification"),
+      ),
+    ).toBe("model_selection_failed");
+  });
+
+  test("keeps submitted tier failures in delivery_uncertain", () => {
+    const error = Object.assign(
+      new Error(
+        "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro.",
+      ),
+      {
+        name: "ThinkingTierUnavailableError",
+        requestedLevel: "pro",
+        notice: "Limit reached. Try again after Aug 16, 2026.",
+      },
+    );
+    expect(classifyGleanFailure(error, true)).toBe("delivery_uncertain");
+  });
+
+  test("writes requested tier and scrubbed upstream notice to a failed envelope", () => {
+    const resultPath = path.join(os.tmpdir(), `oracle-glean-tier-limited-${process.pid}.json`);
+    const error = Object.assign(
+      new Error(
+        "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro.",
+      ),
+      {
+        name: "ThinkingTierUnavailableError",
+        requestedLevel: "pro",
+        notice: "Limit reached. Try again after Aug 16, 2026.",
+      },
+    );
+    const writer = new GleanResultWriter(resultPath);
+    try {
+      writer.fail(error);
+      writer.writeSync();
+      expect(JSON.parse(readFileSync(resultPath, "utf8"))).toMatchObject({
+        failure_class: "tier_limited",
+        effort_requested: "pro",
+        effort_notice: "Limit reached. Try again after Aug 16, 2026.",
+      });
+    } finally {
+      rmSync(resultPath, { force: true });
+    }
+  });
 });
 
 describe("terminal envelope finalization", () => {
