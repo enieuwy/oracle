@@ -68,9 +68,41 @@ const EXIT_CODES: Record<GleanFailureClass, number> = {
   tier_limited: 22,
 };
 
+// TIER_UNAVAILABLE_MESSAGE_RE matches the message ThinkingTierUnavailableError
+// builds, capturing the account-provided reason.
+//
+// The object identity does not always survive: a failing session can be
+// reconstructed from sessionStore's errorMessage string
+// (finalizePrivateGleanSession builds a plain Error from it), and a wrapper may
+// keep the text while dropping the class. The message is authored in this repo
+// and asserted by tests, so recognising it is a backstop, not a guess.
+const TIER_UNAVAILABLE_MESSAGE_RE =
+  /is unavailable on this account \(([^)]*)\); refusing to submit without confirmed /;
+
 export function isThinkingTierUnavailable(error: unknown): boolean {
   // Duck-typing avoids a browser-layer import and survives bundling boundaries.
-  return error instanceof Error && error.name === "ThinkingTierUnavailableError";
+  // The cause chain is walked because BrowserAutomationError and friends wrap a
+  // cause rather than replacing it.
+  for (let current: unknown = error, depth = 0; current !== undefined && depth < 5; depth += 1) {
+    if (current instanceof Error) {
+      if (current.name === "ThinkingTierUnavailableError") return true;
+      if (TIER_UNAVAILABLE_MESSAGE_RE.test(current.message)) return true;
+      current = (current as Error & { cause?: unknown }).cause;
+      continue;
+    }
+    if (typeof current === "string") return TIER_UNAVAILABLE_MESSAGE_RE.test(current);
+    break;
+  }
+  return false;
+}
+
+// tierNoticeFromError recovers the account-provided reason when the structured
+// error was flattened into text, so a caller still learns WHY the tier is shut.
+export function tierNoticeFromError(error: unknown): string | undefined {
+  const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const notice = TIER_UNAVAILABLE_MESSAGE_RE.exec(text)?.[1]?.trim();
+  if (!notice || notice === "no reason given") return undefined;
+  return notice;
 }
 
 type GleanResultState = {
@@ -479,21 +511,29 @@ export class GleanResultWriter {
     // cannot tell an upstream refusal from a broken payload, which is exactly
     // the confusion that made a real session bisect its own input for nothing.
     const raw = scrub(error instanceof Error ? error.message : String(error));
+    // Prefer the structured error, but fall back to the message: a session
+    // reconstructed from sessionStore text still knows which tier was refused and
+    // why, and dropping the reason there would make the caller wait out a blind
+    // default instead of the stated reset.
     const tierError =
-      failure === "tier_limited" && isThinkingTierUnavailable(error)
+      failure === "tier_limited"
         ? (error as Error & { requestedLevel?: unknown; notice?: unknown })
         : undefined;
+    const tierNotice =
+      failure === "tier_limited"
+        ? typeof tierError?.notice === "string"
+          ? tierError.notice
+          : tierNoticeFromError(error)
+        : undefined;
     const tierFields =
-      tierError === undefined
-        ? {}
-        : {
-            ...(typeof tierError.requestedLevel === "string"
+      failure === "tier_limited"
+        ? {
+            ...(typeof tierError?.requestedLevel === "string"
               ? { effort_requested: scrub(tierError.requestedLevel).slice(0, 300) }
               : {}),
-            ...(typeof tierError.notice === "string"
-              ? { effort_notice: scrub(tierError.notice).slice(0, 300) }
-              : {}),
-          };
+            ...(tierNotice ? { effort_notice: scrub(tierNotice).slice(0, 300) } : {}),
+          }
+        : {};
     this.envelope = {
       ...this.envelope,
       status: "failed",

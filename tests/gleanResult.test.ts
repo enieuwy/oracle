@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, it, test, vi } from "vitest";
 import {
   GleanResultWriter,
   armGleanRunDeadline,
@@ -12,6 +12,7 @@ import {
   installGleanSignalHandlers,
   registerGleanBrowserTermination,
   removeGleanSignalHandlers,
+  tierNoticeFromError,
 } from "../src/glean/result.ts";
 
 const root = process.cwd();
@@ -556,5 +557,39 @@ describe("terminal envelope finalization", () => {
     } finally {
       rmSync(resultPath, { force: true });
     }
+  });
+});
+
+describe("tier failures that lost their class", () => {
+  // finalizePrivateGleanSession rebuilds a failed run from sessionStore's
+  // errorMessage, so the named error is gone and only its text survives. Live
+  // proof: a real capped-account run reported model_selection_failed (exit 14)
+  // and no reset reason, because classification only looked at the object.
+  const flattened = new Error(
+    "Thinking time: Pro is unavailable on this account (Limit reached. Try again after Aug 16, 2026.); refusing to submit without confirmed Pro.",
+  );
+
+  it("classifies a flattened tier refusal as tier_limited", () => {
+    expect(classifyGleanFailure(flattened, false)).toBe("tier_limited");
+    expect(gleanExitCode(classifyGleanFailure(flattened, false))).toBe(22);
+  });
+
+  it("recovers the notice from a wrapper that kept only the cause", () => {
+    const wrapped = new Error("Browser automation failed", { cause: flattened });
+    expect(classifyGleanFailure(wrapped, false)).toBe("tier_limited");
+    expect(tierNoticeFromError(flattened)).toBe("Limit reached. Try again after Aug 16, 2026.");
+  });
+
+  it("still classifies a genuine picker fault as model_selection_failed", () => {
+    const drift = new Error("Thinking time: selection unverified for pro (requested Pro).");
+    expect(classifyGleanFailure(drift, false)).toBe("model_selection_failed");
+  });
+
+  it("does not invent a notice when the message says none was given", () => {
+    const silent = new Error(
+      "Thinking time: Pro is unavailable on this account (no reason given); refusing to submit without confirmed Pro.",
+    );
+    expect(classifyGleanFailure(silent, false)).toBe("tier_limited");
+    expect(tierNoticeFromError(silent)).toBeUndefined();
   });
 });

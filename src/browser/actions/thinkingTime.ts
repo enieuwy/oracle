@@ -65,6 +65,28 @@ export class ThinkingTierUnavailableError extends BrowserAutomationError {
   }
 }
 
+// EffortProbeAbort ends a run immediately after effort selection resolves.
+//
+// Fork-only. Verifying that a requested tier was really applied otherwise costs a
+// full submitted request, which is exactly what a capped account cannot spend.
+// ORACLE_GLEAN_EFFORT_PROBE=1 turns any run into a free attestation: the picker
+// is driven for real, the outcome and its diagnostic are logged, and nothing is
+// ever submitted. It exists because a claimed "switched to Pro" once submitted at
+// Extra High, and no evidence survived the success path to prove why.
+export class EffortProbeAbort extends Error {
+  readonly probedStatus: string;
+  readonly probedLabel: string | null;
+
+  constructor(status: string, label: string | null) {
+    super(
+      `Effort probe: selection reported ${status}${label ? ` (${label})` : ""}; aborting before submission.`,
+    );
+    this.name = "EffortProbeAbort";
+    this.probedStatus = status;
+    this.probedLabel = label;
+  }
+}
+
 function confirmedThinkingTarget(
   level: ThinkingTimeLevel,
   capitalizedLevel: string,
@@ -127,13 +149,26 @@ export async function ensureThinkingTime(
     strictRequestedEffort ||
     level === "pro" ||
     ((targetModelKind === "pro" || observedModelKind === "pro") && level === "extended");
+  const effortProbeOnly = process.env.ORACLE_GLEAN_EFFORT_PROBE === "1";
+
+  // A claimed success is the one outcome that used to leave no evidence, and it is
+  // the outcome that can silently cost a request at the wrong tier. Under strict
+  // effort the diagnostic is logged for successes too, so "switched to Pro" can be
+  // audited against what the picker actually contained.
+  const auditSuccess = (status: string, label: string | null) => {
+    if (!strictProEffort && !effortProbeOnly) return;
+    logPickerDiagnostic(result, logger);
+    if (effortProbeOnly) throw new EffortProbeAbort(status, label);
+  };
 
   switch (result?.status) {
     case "already-selected":
       logger(formatBrowserThinkingLog(`${result.label ?? capitalizedLevel} (already selected)`));
+      auditSuccess(result.status, result.label ?? capitalizedLevel);
       return;
     case "switched":
       logger(formatBrowserThinkingLog(result.label ?? capitalizedLevel));
+      auditSuccess(result.status, result.label ?? capitalizedLevel);
       return;
     case "option-disabled": {
       await logDomFailure(Runtime, logger, "thinking-option-disabled");
