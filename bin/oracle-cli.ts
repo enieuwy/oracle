@@ -4,6 +4,15 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
 import type { OptionValues } from "commander";
+// rumen rename (glean -> rumen, rumen ADR-0044): the harness now spells the
+// private protocol flags --rumen-*; normalize them to the historical --glean-*
+// spellings before any argv consumer runs (Commander and the raw argv scans in
+// privateGleanCommand both read process.argv). `--rumen-x value` passes the
+// value as its own argument and `--rumen-x=value` keeps its suffix, so a prefix
+// rewrite covers both forms.
+process.argv = process.argv.map((arg) =>
+  arg.startsWith("--rumen-") ? "--glean-" + arg.slice("--rumen-".length) : arg,
+);
 // Allow `npx @steipete/oracle oracle-mcp` to resolve the MCP server even though npx runs the default binary.
 if (process.argv[2] === "oracle-mcp") {
   const { startMcpServer } = await import("../src/mcp/server.js");
