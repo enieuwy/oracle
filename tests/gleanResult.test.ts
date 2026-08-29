@@ -14,6 +14,7 @@ import {
   removeGleanSignalHandlers,
   tierNoticeFromError,
 } from "../src/glean/result.ts";
+import { BrowserAutomationError } from "../src/oracle/errors.js";
 
 const root = process.cwd();
 const cliModule = path.join(root, "bin", "oracle-cli.ts");
@@ -592,4 +593,65 @@ describe("tier failures that lost their class", () => {
     expect(classifyGleanFailure(silent, false)).toBe("tier_limited");
     expect(tierNoticeFromError(silent)).toBeUndefined();
   });
+});
+
+// This pins a DELIBERATE non-feature. An earlier version of this fix let the
+// commit probe clear the submission latch, so a unanimous all-false read
+// reported submitted:false and the consumer retried the work. Review showed the
+// evidence cannot support that: composerCleared cannot separate "never
+// dispatched" from "awaiting a response", baseline is compared with no document
+// identity check, and any read is an instant rather than an interval - the
+// backend can accept, and charge, after teardown.
+//
+// The consumer's rule (rumen ADR-0041) is that absence of evidence is unchanged
+// ambiguity and only a PROVEN pre-submission failure may be reported as never
+// attempted. So the latch stays and a human resolves the fence. If someone
+// re-adds a downgrade here, this fails.
+describe("a commit-probe observation never clears the submission latch", () => {
+  for (const [name, details] of [
+    [
+      "unanimous no-commit observation",
+      {
+        stage: "submit-prompt",
+        code: "prompt-commit-timeout",
+        noCommitObserved: true,
+        commitProbe: { baseline: 0, hasNewTurn: false, composerCleared: false },
+      },
+    ],
+    [
+      "too-large branch with the same observation",
+      { stage: "submit-prompt", code: "prompt-too-large", noCommitObserved: true },
+    ],
+    // A field name from the withdrawn design. If it ever reappears as a live
+    // signal, this case is what notices.
+    [
+      "a resurrected proof-shaped field",
+      { stage: "submit-prompt", code: "prompt-commit-timeout", provenNotSubmitted: true },
+    ],
+  ] as const) {
+    test(`${name} leaves the run reported as spent`, () => {
+      const resultPath = path.join(
+        os.tmpdir(),
+        `oracle-glean-nodowngrade-${process.pid}-${Math.random()}.json`,
+      );
+      const writer = new GleanResultWriter(resultPath);
+      writer.setSubmitted(true);
+      writer.fail(
+        new BrowserAutomationError(
+          "Prompt did not appear in conversation before timeout (send may have failed). No turn was created and the composer still held the prompt when checked.",
+          details as Record<string, unknown>,
+        ),
+      );
+      writer.writeSync();
+      try {
+        expect(JSON.parse(readFileSync(resultPath, "utf8"))).toMatchObject({
+          status: "failed",
+          submitted: true,
+          failure_class: "delivery_uncertain",
+        });
+      } finally {
+        rmSync(resultPath, { force: true });
+      }
+    });
+  }
 });

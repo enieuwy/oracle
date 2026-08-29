@@ -1361,33 +1361,54 @@ async function verifyPromptCommitted(
   const finalProbe = await Runtime.evaluate({ expression: script, returnByValue: true })
     .then((res) => res?.result?.value as CommitProbeState | undefined)
     .catch(() => undefined);
-  const probe = finalProbe && typeof finalProbe === "object" ? finalProbe : lastProbe;
+  // freshProbe is the post-deadline read and nothing else. The merged `probe`
+  // below may fall back to the last successful poll for DIAGNOSTICS, but the
+  // reported observation must not: a probe taken earlier in the loop cannot
+  // speak about what happened after it was taken, and a failed final read is
+  // itself suspicious, because the read throws when the execution context goes
+  // away and creating a turn is one of the things that does that.
+  const freshProbe = finalProbe && typeof finalProbe === "object" ? finalProbe : undefined;
+  const probe = freshProbe ?? lastProbe;
   if (logger) {
     logger(
       `Prompt commit check failed; latest state: ${probe ? JSON.stringify(summarizeCommitProbe(probe)) : "unavailable"}`,
     );
     await logDomFailure(Runtime, logger, "prompt-commit");
   }
+  // An operator resolving the resulting fence needs to know WHICH failure this
+  // was, and the envelope's `detail` is built from this message. Naming the
+  // observation here is the difference between "send may have failed" - which
+  // says nothing - and a line that tells them no turn was ever created.
+  //
+  // It is an observation and NOT a submission verdict. See
+  // commitProbeShowsNoCommit for why this cannot decide whether the allowance
+  // was spent.
+  const noCommitObserved = commitProbeShowsNoCommit(freshProbe);
+  const observation = noCommitObserved
+    ? " No turn was created and the composer still held the prompt when checked, so it may never have been sent - recover the session before assuming the request was spent."
+    : "";
   if (prompt.trim().length >= 50_000) {
     throw new BrowserAutomationError(
-      "Prompt did not appear in conversation before timeout (likely too large).",
-
+      `Prompt did not appear in conversation before timeout (likely too large).${observation}`,
       {
         stage: "submit-prompt",
         code: "prompt-too-large",
         promptLength: prompt.trim().length,
         timeoutMs,
+        commitProbe: probe ? summarizeCommitProbe(probe) : undefined,
+        noCommitObserved,
       },
     );
   }
   throw new BrowserAutomationError(
-    "Prompt did not appear in conversation before timeout (send may have failed)",
+    `Prompt did not appear in conversation before timeout (send may have failed).${observation}`,
     {
       stage: "submit-prompt",
       code: "prompt-commit-timeout",
       promptLength: prompt.trim().length,
       timeoutMs,
       commitProbe: probe ? summarizeCommitProbe(probe) : undefined,
+      noCommitObserved,
     },
   );
 }
@@ -1444,9 +1465,65 @@ function summarizeCommitProbe(probe: CommitProbeState): Record<string, unknown> 
   };
 }
 
+// commitProbeShowsNoCommit reports that the post-deadline read saw NO sign of a
+// commit. It is an OBSERVATION, and it deliberately does not decide whether the
+// allowance was spent.
+//
+// It cannot. Three limits were established by review, and each one is enough on
+// its own:
+//
+//   - composerCleared reads the CURRENT text of whichever inputs match. It
+//     cannot distinguish "the client never dispatched" from "the client
+//     dispatched and is awaiting a response", and a remounted composer, a
+//     restored draft, or a hidden stale textarea can all read false AFTER the
+//     backend accepted the message.
+//   - baseline is captured before dispatch and compared blind, with no document
+//     or URL identity check, so a navigated page with fewer turns reports
+//     hasNewTurn=false.
+//   - Any single read is an instant, not an interval. A request still in flight
+//     can be accepted, and charged, immediately after we look - and the backend
+//     can accept after teardown whatever the DOM said.
+//
+// So this NEVER clears the submission latch. The latch fires from the submit
+// attempt and stays: the consumer's own rule (rumen ADR-0041) is that absence
+// of evidence is unchanged ambiguity, never proof of non-submission, and only a
+// proven pre-submission failure may be reported as never attempted. A prompt
+// commit timeout cannot be proven pre-submission from the DOM, so it fences and
+// a human resolves it.
+//
+// What this DOES buy is the operator's time. Every condition below false is the
+// shape of the 2026-08-23 failure, whose fence stayed open six days - not
+// because the decision was hard, but because nothing in the failure said what
+// had been seen. Naming it in the message puts it in the envelope's `detail`
+// and from there into the fence reason, so recovery starts from evidence.
+//
+// Every condition must be EXPLICITLY false. An absent field is unknown, and an
+// unknown must not strengthen the report.
+function commitProbeShowsNoCommit(probe: CommitProbeState | undefined): boolean {
+  if (!probe) return false;
+  if (
+    typeof probe.baseline !== "number" ||
+    !Number.isFinite(probe.baseline) ||
+    probe.baseline < 0
+  ) {
+    return false;
+  }
+  return (
+    probe.composerCleared === false &&
+    probe.hasNewTurn === false &&
+    probe.userMatched === false &&
+    probe.prefixMatched === false &&
+    probe.lastMatched === false &&
+    probe.assistantVisible === false &&
+    probe.stopVisible === false &&
+    probe.inConversation === false
+  );
+}
+
 // biome-ignore lint/style/useNamingConvention: test-only export used in vitest suite
 export const __test__ = {
   attemptSendButton,
+  commitProbeShowsNoCommit,
   insertPromptText,
   sendButtonTimeoutMs,
   verifyPromptCommitted,

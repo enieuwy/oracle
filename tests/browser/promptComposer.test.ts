@@ -5,6 +5,7 @@ import {
   submitPrompt,
 } from "../../src/browser/actions/promptComposer.js";
 import { BrowserAutomationError } from "../../src/oracle/errors.js";
+import { classifyGleanFailure } from "../../src/glean/result.js";
 import {
   CONVERSATION_TURN_CONTAINER_SELECTOR,
   CONVERSATION_TURN_SELECTOR,
@@ -1173,5 +1174,142 @@ describe("promptComposer", () => {
         vi.useRealTimers();
       }
     });
+  });
+});
+
+// The commit probe reports an observation and MUST NOT become a submission
+// verdict. These tests pin both halves: what it reports, and that reporting it
+// is all it does.
+describe("commitProbeShowsNoCommit", () => {
+  const allNegative = {
+    baseline: 0,
+    userMatched: false,
+    prefixMatched: false,
+    lastMatched: false,
+    hasNewTurn: false,
+    stopVisible: false,
+    assistantVisible: false,
+    composerCleared: false,
+    inConversation: false,
+  };
+
+  test("reports no commit when every indicator is explicitly false", () => {
+    expect(promptComposer.commitProbeShowsNoCommit(allNegative)).toBe(true);
+  });
+
+  test("an absent probe reports nothing", () => {
+    expect(promptComposer.commitProbeShowsNoCommit(undefined)).toBe(false);
+    expect(promptComposer.commitProbeShowsNoCommit({})).toBe(false);
+  });
+
+  for (const baseline of [undefined, -1, Number.NaN]) {
+    test(`an unmeasurable baseline (${String(baseline)}) reports nothing`, () => {
+      expect(promptComposer.commitProbeShowsNoCommit({ ...allNegative, baseline })).toBe(false);
+    });
+  }
+
+  for (const field of [
+    "composerCleared",
+    "hasNewTurn",
+    "userMatched",
+    "prefixMatched",
+    "lastMatched",
+    "assistantVisible",
+    "stopVisible",
+    "inConversation",
+  ] as const) {
+    test(`a single positive ${field} withdraws the report`, () => {
+      expect(promptComposer.commitProbeShowsNoCommit({ ...allNegative, [field]: true })).toBe(
+        false,
+      );
+    });
+    test(`a missing ${field} withdraws the report`, () => {
+      const partial = { ...allNegative };
+      delete (partial as Record<string, unknown>)[field];
+      expect(promptComposer.commitProbeShowsNoCommit(partial)).toBe(false);
+    });
+  }
+});
+
+describe("the commit timeout reports what it saw, and decides nothing", () => {
+  const unanimous = {
+    baseline: 0,
+    turnsCount: 0,
+    userMatched: false,
+    prefixMatched: false,
+    lastMatched: false,
+    hasNewTurn: false,
+    stopVisible: false,
+    assistantVisible: false,
+    composerCleared: false,
+    inConversation: false,
+  };
+
+  async function rejectionFor(
+    prompt: string,
+    evaluate: () => Promise<unknown>,
+  ): Promise<{ details?: Record<string, unknown>; message?: string }> {
+    const runtime = { evaluate: vi.fn(evaluate) } as unknown as {
+      evaluate: (args: { expression: string; returnByValue?: boolean }) => Promise<unknown>;
+    };
+    const promise = promptComposer.verifyPromptCommitted(runtime as never, prompt, 150);
+    const assertion = promise.then(
+      () => {
+        throw new Error("expected verifyPromptCommitted to reject");
+      },
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    return (await assertion) as { details?: Record<string, unknown>; message?: string };
+  }
+
+  function unanimousEvaluate(): () => Promise<unknown> {
+    let calls = 0;
+    return async () => {
+      calls += 1;
+      return calls === 1 ? { result: { value: 0 } } : { result: { value: unanimous } };
+    };
+  }
+
+  // Both branches must carry it. Only prompt-commit-timeout was reachable in
+  // this file before, so the too-large branch could silently lose the report.
+  for (const [name, prompt, code] of [
+    ["commit timeout", "hello", "prompt-commit-timeout"],
+    ["too large", "x".repeat(50_000), "prompt-too-large"],
+  ] as const) {
+    test(`${name} carries the observation`, async () => {
+      vi.useFakeTimers();
+      try {
+        const error = await rejectionFor(prompt, unanimousEvaluate());
+        expect(error.details).toMatchObject({ code, noCommitObserved: true });
+        expect(error.message).toMatch(/no turn was created/i);
+        // classifyGleanFailure derives response_timeout from the PROSE, so the
+        // appended sentence must not cost the class.
+        expect(classifyGleanFailure(error, false)).toBe("response_timeout");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  // A stale probe cannot report on what happened after it was taken, and losing
+  // the final read is not neutral: it throws when the execution context goes
+  // away, which is one of the things creating a turn does.
+  test("a stale probe is not reported as no-commit when the final read is lost", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const error = await rejectionFor("hello", async () => {
+        calls += 1;
+        if (calls === 1) return { result: { value: 0 } };
+        if (calls <= 3) return { result: { value: unanimous } };
+        throw new Error("Execution context was destroyed.");
+      });
+      expect(error.details).toMatchObject({ noCommitObserved: false });
+      // The diagnostic still shows the last state actually seen.
+      expect(error.details?.commitProbe).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
