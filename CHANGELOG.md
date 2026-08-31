@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Browser: select and verify thinking effort in ChatGPT's direct-slider picker without an Advanced submenu, keeping explicit Pro requests fail-closed. Fixes #422. (Cherry-picked from upstream b493dcd0 / #424.)
+
 ## 0.18.0 — 2026-08-14
 
 ### Changed
