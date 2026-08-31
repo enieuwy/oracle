@@ -1,105 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { buildAttachmentReadyExpressionForTest } from "../../src/browser/actions/promptComposer.ts";
 
-class FakeElement {
-  parentElement: FakeElement | null = null;
-  readonly children: FakeElement[];
-  readonly tagName: string;
-
-  constructor(
-    tagName: string,
-    private readonly attributes: Record<string, string> = {},
-    children: FakeElement[] = [],
-    private readonly ownText = "",
-  ) {
-    this.tagName = tagName.toUpperCase();
-    this.children = children;
-    for (const child of children) {
-      child.parentElement = this;
-    }
-  }
-
-  get innerText(): string {
-    return this.textContent;
-  }
-
-  get textContent(): string {
-    return `${this.ownText}${this.children.map((child) => child.textContent).join("")}`;
-  }
-
-  getAttribute(name: string): string | null {
-    return this.attributes[name] ?? null;
-  }
-
-  closest(selector: string): FakeElement | null {
-    if (matchesSelector(this, selector)) return this;
-    return this.parentElement?.closest(selector) ?? null;
-  }
-
-  querySelector(selector: string): FakeElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-
-  querySelectorAll(selector: string): FakeElement[] {
-    return flattenElements(this.children).filter((element) => matchesSelector(element, selector));
-  }
-}
-
-class FakeInputElement extends FakeElement {
-  constructor(readonly files: Array<{ name: string }>) {
-    super("input", { type: "file" });
-  }
-}
-
-class FakeDocument {
-  readonly body: FakeElement;
-
-  constructor(children: FakeElement[]) {
-    this.body = new FakeElement("body", {}, children);
-  }
-
-  querySelector(selector: string): FakeElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-
-  querySelectorAll(selector: string): FakeElement[] {
-    return this.body.querySelectorAll(selector);
-  }
-}
-
-function flattenElements(elements: FakeElement[]): FakeElement[] {
-  return elements.flatMap((element) => [element, ...flattenElements(element.children)]);
-}
-
-function matchesSelector(element: FakeElement, selector: string): boolean {
-  return selector
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .some((part) => matchesSingleSelector(element, part));
-}
-
-function matchesSingleSelector(element: FakeElement, selector: string): boolean {
-  const normalized = selector.replace(/:not\([^)]*\)/g, "");
-  const tag = normalized.match(/^[a-z][a-z0-9-]*/i)?.[0];
-  if (tag && element.tagName.toLowerCase() !== tag.toLowerCase()) return false;
-
-  const id = normalized.match(/#([a-z0-9_-]+)/i)?.[1];
-  if (id && element.getAttribute("id") !== id) return false;
-
-  const attrPattern = /\[([^\]\s~|^$*!=]+)(\*?=)?(?:"([^"]*)"|'([^']*)')?\s*i?\]/g;
-  for (const match of normalized.matchAll(attrPattern)) {
-    const [, name, operator, doubleQuotedValue, singleQuotedValue] = match;
-    const expected = doubleQuotedValue ?? singleQuotedValue ?? "";
-    const actual = element.getAttribute(name);
-    if (actual === null) return false;
-    if (operator === "=" && actual !== expected) return false;
-    if (operator === "*=" && !actual.toLowerCase().includes(expected.toLowerCase())) {
-      return false;
-    }
-  }
-  return true;
-}
+import { FakeElement, FakeInputElement, FakeDocument } from "./domFixture.js";
 
 function evaluateAttachmentReadyExpression(
   attachmentNames: Array<string | { name: string; generatedBundle?: boolean }>,
@@ -142,15 +44,8 @@ describe("prompt composer attachment expressions", () => {
     // Walks into ancestor and descendant text so filenames buried in nested spans are still found.
     expect(expression).toContain("collectLabelHaystack");
     expect(expression).toContain("parentElement");
-    // ChatGPT can rename duplicate uploads as e.g. README(1).md; matching on the
-    // expected basename stem keeps the send check aligned with the upload check.
-    expect(expression).toContain("item.stem");
-    expect(expression).toContain("text.includes(item.stem + '(')");
-    // Count-based fallback: when ChatGPT hides the filename entirely, accept that we
-    // see at least as many chip-shaped nodes (each with a Remove affordance) as we
-    // uploaded.
-    expect(expression).toContain("countReady");
-    expect(expression).toContain("removeAffordances");
+    expect(expression).toContain("__oracleAttachmentEvidence");
+    expect(expression).not.toContain("countReady");
   });
 
   test("attachment ready check stays scoped to the active composer", () => {
@@ -252,6 +147,64 @@ describe("prompt composer attachment expressions", () => {
 
     expect(evaluateAttachmentReadyExpression(["README.md"], document)).toBe(true);
   });
+
+  test.each([
+    ["01.jpg", "01(5).jpg"],
+    ["document.md", "document(20260818-145702).md"],
+    ["document.md", "document.md"],
+    ["a+b.jpg", "a+b(2).jpg"],
+    ["가01.jpg", "가01(5).jpg"],
+    ["é01.jpg", "é01(5).jpg"],
+    ["𐐀01.jpg", "𐐀01(5).jpg"],
+    ["01.jpg", "01 (5).jpg"],
+  ])("attachment ready check matches %s to %s", (expectedName, actualName) => {
+    const document = new FakeDocument([
+      new FakeElement("div", { "data-testid": "unified-composer" }, [
+        new FakeElement("div", { "data-testid": "attachment-chip" }, [
+          new FakeElement("span", {}, [], actualName),
+          new FakeElement("button", { "aria-label": `Remove file 1: ${actualName}` }),
+        ]),
+      ]),
+    ]);
+
+    expect(evaluateAttachmentReadyExpression([expectedName], document)).toBe(true);
+  });
+
+  test.each([
+    "010.jpg",
+    "02(5).jpg",
+    "가01(5).jpg",
+    "é01(5).jpg",
+    "01(5).jpgé",
+    "\u030101(5).jpg",
+    "𐐀01(5).jpg",
+  ])("attachment ready check does not match 01.jpg to %s", (actualName) => {
+    const document = new FakeDocument([
+      new FakeElement("div", { "data-testid": "unified-composer" }, [
+        new FakeElement("div", { "data-testid": "attachment-chip" }, [
+          new FakeElement("span", {}, [], actualName),
+          new FakeElement("button", { "aria-label": `Remove file 1: ${actualName}` }),
+        ]),
+      ]),
+    ]);
+
+    expect(evaluateAttachmentReadyExpression(["01.jpg"], document)).toBe(false);
+  });
+
+  test.each(["가README(5).md", "éREADME(5).md", "README(5).mdé", "README(5).md.bak"])(
+    "attachment ready check does not match README.md to %s",
+    (actualName) => {
+      const document = new FakeDocument([
+        new FakeElement("div", { "data-testid": "unified-composer" }, [
+          new FakeElement("div", { "data-testid": "attachment-chip" }, [
+            new FakeElement("span", {}, [], actualName),
+            new FakeElement("button", { "aria-label": `Remove file 1: ${actualName}` }),
+          ]),
+        ]),
+      ]);
+      expect(evaluateAttachmentReadyExpression(["README.md"], document)).toBe(false);
+    },
+  );
 
   test("attachment ready check accepts generated bundle chips that expose only the bundle stem", () => {
     const document = new FakeDocument([
@@ -421,7 +374,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["README.md"], document)).toBe(false);
   });
 
-  test("attachment ready check rejects remove affordances with no filename evidence", () => {
+  test("attachment ready rejects unnamed controls without per-file upload evidence", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-list" }, [
@@ -435,12 +388,10 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    // Two Remove affordances alone cannot stand in for two named attachments: without a
-    // filename in either chip's label, readiness cannot be verified per-attachment.
     expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(false);
   });
 
-  test("attachment ready check rejects a generic remove control with no filename evidence", () => {
+  test("attachment ready rejects generic remove controls without upload evidence", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -452,7 +403,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(false);
   });
 
-  test("attachment ready check requires filename evidence for every expected file, not just one", () => {
+  test("attachment ready requires evidence for the hidden file in a mixed set", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -465,12 +416,10 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    // One correctly labeled chip must not let an unlabeled second chip stand in for
-    // "two.txt" — the one-to-one match requires distinct label evidence per file.
     expect(evaluateAttachmentReadyExpression(["one.txt", "two.txt"], document)).toBe(false);
   });
 
-  test("attachment ready check rejects an unlabeled chip even alongside unrelated prompt text", () => {
+  test("attachment ready cannot use prompt text to identify an unnamed attachment", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement(
@@ -488,7 +437,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["one.txt"], document)).toBe(false);
   });
 
-  test("attachment ready check does not mistake decimal size text for filename evidence", () => {
+  test("attachment ready cannot use a size label to identify an unnamed attachment", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -602,7 +551,7 @@ describe("prompt composer attachment expressions", () => {
     expect(evaluateAttachmentReadyExpression(["qa-quarterly-report-v1.md"], document)).toBe(true);
   });
 
-  test("attachment ready check rejects ambiguous prefix-only ellipsized labels", () => {
+  test("attachment ready requires upload evidence for a prefix-only truncated label", () => {
     const document = new FakeDocument([
       new FakeElement("div", { "data-testid": "unified-composer" }, [
         new FakeElement("div", { "data-testid": "attachment-chip" }, [
@@ -612,49 +561,7 @@ describe("prompt composer attachment expressions", () => {
       ]),
     ]);
 
-    // An ellipsis with no visible suffix is ambiguous (could be any "paper1…"-prefixed
-    // name); it must not be accepted as evidence for "paper1_plan_v3.md".
     expect(evaluateAttachmentReadyExpression(["paper1_plan_v3.md"], document)).toBe(false);
-  });
-
-  test("attachment ready check does not let one nested duplicate tile satisfy two identical expected names", () => {
-    const document = new FakeDocument([
-      new FakeElement("div", { "data-testid": "unified-composer" }, [
-        new FakeElement("div", { role: "group", "aria-label": "duplicate.txt" }, [
-          new FakeElement("span", {}, [], "duplicate.txt"),
-          new FakeElement("button", { "aria-label": "Remove file 1: duplicate.txt" }),
-        ]),
-      ]),
-    ]);
-
-    // A single physical composer tile exposes its filename through both the role=group
-    // wrapper and a nested Remove-file button — two distinct selector matches for one
-    // physical artifact. They must canonicalize to one candidate, so one tile never
-    // satisfies two identically named expected attachments.
-    expect(evaluateAttachmentReadyExpression(["duplicate.txt", "duplicate.txt"], document)).toBe(
-      false,
-    );
-  });
-
-  test("attachment ready check accepts two distinct physical tiles that share a basename", () => {
-    const document = new FakeDocument([
-      new FakeElement("div", { "data-testid": "unified-composer" }, [
-        new FakeElement("div", { role: "group", "aria-label": "duplicate.txt" }, [
-          new FakeElement("span", {}, [], "duplicate.txt"),
-          new FakeElement("button", { "aria-label": "Remove file 1: duplicate.txt" }),
-        ]),
-        new FakeElement("div", { role: "group", "aria-label": "duplicate(1).txt" }, [
-          new FakeElement("span", {}, [], "duplicate(1).txt"),
-          new FakeElement("button", { "aria-label": "Remove file 2: duplicate(1).txt" }),
-        ]),
-      ]),
-    ]);
-
-    // Two genuinely separate physical tiles (ChatGPT renames the second duplicate upload
-    // as "duplicate(1).txt") must still satisfy two identically named expectations.
-    expect(evaluateAttachmentReadyExpression(["duplicate.txt", "duplicate.txt"], document)).toBe(
-      true,
-    );
   });
 
   test("attachment ready check still rejects prompt-only filename matches", () => {

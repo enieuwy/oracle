@@ -1001,10 +1001,12 @@ describe("promptComposer", () => {
         undefined,
         undefined,
       );
-      await vi.advanceTimersByTimeAsync(1_000);
+      // The stability gate measures twice before it trusts a point, so the click
+      // starts one 150ms beat later than the release's own 1s delay.
+      await vi.advanceTimersByTimeAsync(1_300);
 
       await expect(result).resolves.toBe(true);
-      expect(evaluate).toHaveBeenCalledTimes(1);
+      expect(evaluate).toHaveBeenCalledTimes(2);
       expect(input.dispatchMouseEvent).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
@@ -1175,6 +1177,270 @@ describe("promptComposer", () => {
       }
     });
   });
+
+  // Upstream #434: activation happens before measurement, and a measured point
+  // is only clicked once it repeats - the stale-coordinate miss that left a
+  // filled composer with no turn created.
+
+  test("does not send Enter while a trusted click commits after the old fallback deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0);
+      let clickedAt: number | null = null;
+      const runtime = {
+        evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+          if (expression.includes("document.readyState")) {
+            return { result: { value: { ready: true, composer: true, fileInput: false } } };
+          }
+          if (expression.includes("focused: true")) {
+            return { result: { value: { focused: true } } };
+          }
+          if (expression.includes("editorText")) {
+            return {
+              result: {
+                value: {
+                  editorText: "hello",
+                  fallbackValue: "",
+                  activeValue: "hello",
+                  // This fork refuses to submit without framework-backed proof of
+                  // what the composer holds, so the stub must supply it.
+                  submissionValue: "hello",
+                  submissionStateKnown: true,
+                },
+              },
+            };
+          }
+          if (expression.includes("button.scrollIntoView")) {
+            return { result: { value: { status: "point", x: 10, y: 20 } } };
+          }
+          if (expression.includes("oracle-post-click-composer-probe")) {
+            const elapsed = clickedAt === null ? 0 : Date.now() - clickedAt;
+            return { result: { value: elapsed < 2_500 } };
+          }
+          const committed = clickedAt !== null && Date.now() - clickedAt >= 2_500;
+          return {
+            result: {
+              value: {
+                baseline: 0,
+                turnsCount: committed ? 1 : 0,
+                userMatched: committed,
+                prefixMatched: false,
+                lastMatched: committed,
+                hasNewTurn: committed,
+                stopVisible: committed,
+                assistantVisible: false,
+                composerCleared: committed,
+                inConversation: true,
+              },
+            },
+          };
+        }),
+      };
+      const input = {
+        insertText: vi.fn(),
+        dispatchKeyEvent: vi.fn(),
+        dispatchMouseEvent: vi.fn(async ({ type }: { type: string }) => {
+          if (type === "mouseReleased") clickedAt = Date.now();
+        }),
+      };
+      const logger = Object.assign(vi.fn(), { verbose: false });
+
+      const result = submitPrompt(
+        {
+          runtime: runtime as never,
+          input: input as never,
+          baselineTurns: 0,
+        },
+        "hello",
+        logger as never,
+      );
+      await vi.advanceTimersByTimeAsync(3_500);
+
+      await expect(result).resolves.toBe(1);
+      expect(input.dispatchKeyEvent).not.toHaveBeenCalled();
+      expect(input.dispatchMouseEvent).toHaveBeenCalledTimes(3);
+      expect(input.dispatchMouseEvent).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ type: "mousePressed", button: "left" }),
+      );
+      expect(input.dispatchMouseEvent).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ type: "mouseReleased", button: "left" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("uses one Enter key sequence only when no send-button click was issued", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi.fn(async ({ expression }: { expression: string }) => {
+          if (expression.includes("document.readyState")) {
+            return { result: { value: { ready: true, composer: true, fileInput: false } } };
+          }
+          if (expression.includes("focused: true")) {
+            return { result: { value: { focused: true } } };
+          }
+          if (expression.includes("editorText")) {
+            return {
+              result: {
+                value: {
+                  editorText: "hello",
+                  fallbackValue: "",
+                  activeValue: "hello",
+                  submissionValue: "hello",
+                  submissionStateKnown: true,
+                },
+              },
+            };
+          }
+          if (expression.includes("button.scrollIntoView")) {
+            return { result: { value: { status: "missing" } } };
+          }
+          return {
+            result: {
+              value: {
+                baseline: 0,
+                turnsCount: 1,
+                userMatched: true,
+                prefixMatched: false,
+                lastMatched: true,
+                hasNewTurn: true,
+                stopVisible: true,
+                assistantVisible: false,
+                composerCleared: true,
+                inConversation: true,
+              },
+            },
+          };
+        }),
+      };
+      const input = {
+        insertText: vi.fn(),
+        dispatchKeyEvent: vi.fn(),
+        dispatchMouseEvent: vi.fn(),
+      };
+      const logger = Object.assign(vi.fn(), { verbose: false });
+
+      const result = submitPrompt(
+        {
+          runtime: runtime as never,
+          input: input as never,
+          baselineTurns: 0,
+        },
+        "hello",
+        logger as never,
+      );
+      // A 'missing' send button keeps polling here rather than breaking out: with
+      // attachments ChatGPT enables the control a beat after the chip renders, and
+      // failing on the first look turned that race into a hard failure. So the
+      // Enter fallback is only reached after the 20s send-button deadline.
+      await vi.advanceTimersByTimeAsync(21_000);
+
+      await expect(result).resolves.toBe(1);
+      expect(input.dispatchKeyEvent).toHaveBeenCalledTimes(2);
+      expect(input.dispatchKeyEvent).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ type: "keyDown", key: "Enter" }),
+      );
+      expect(input.dispatchKeyEvent).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ type: "keyUp", key: "Enter" }),
+      );
+      expect(input.dispatchMouseEvent).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("activates the target before measuring fresh trusted-click coordinates", async () => {
+    vi.useFakeTimers();
+    try {
+      const events: string[] = [];
+      let activated = false;
+      const runtime = {
+        evaluate: vi.fn(async () => {
+          events.push("measurePoint");
+          return {
+            result: {
+              value: activated
+                ? { status: "point", x: 30, y: 40 }
+                : { status: "point", x: 10, y: 20 },
+            },
+          };
+        }),
+      };
+      const input = {
+        dispatchMouseEvent: vi.fn(async ({ type }: { type: string }) => {
+          events.push(type);
+        }),
+      };
+      const page = {
+        bringToFront: vi.fn(async () => {
+          activated = true;
+          events.push("bringToFront");
+        }),
+      };
+
+      const result = promptComposer.attemptSendButton(
+        runtime as never,
+        input as never,
+        undefined,
+        undefined,
+        undefined,
+        page as never,
+      );
+      await vi.advanceTimersByTimeAsync(350);
+
+      await expect(result).resolves.toBe(true);
+      expect(events).toEqual([
+        "bringToFront",
+        "measurePoint",
+        "measurePoint",
+        "mouseMoved",
+        "mousePressed",
+        "mouseReleased",
+      ]);
+      expect(page.bringToFront).toHaveBeenCalledTimes(1);
+      expect(input.dispatchMouseEvent).toHaveBeenNthCalledWith(1, {
+        type: "mouseMoved",
+        x: 30,
+        y: 40,
+      });
+      expect(input.dispatchMouseEvent).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("waits through scrolling and a layout snap before issuing its only click", async () => {
+    vi.useFakeTimers();
+    try {
+      const runtime = {
+        evaluate: vi
+          .fn()
+          .mockResolvedValueOnce({ result: { value: { status: "settling" } } })
+          .mockResolvedValueOnce({ result: { value: { status: "point", x: 10, y: 20 } } })
+          .mockResolvedValue({ result: { value: { status: "point", x: 30, y: 40 } } }),
+      };
+      const input = { dispatchMouseEvent: vi.fn() };
+      const result = promptComposer.attemptSendButton(runtime as never, input as never);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(result).resolves.toBe(true);
+      expect(input.dispatchMouseEvent).toHaveBeenCalledTimes(3);
+      expect(input.dispatchMouseEvent).toHaveBeenNthCalledWith(2, {
+        type: "mousePressed",
+        x: 30,
+        y: 40,
+        button: "left",
+        clickCount: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // The commit probe reports an observation and MUST NOT become a submission
@@ -1271,17 +1537,22 @@ describe("the commit timeout reports what it saw, and decides nothing", () => {
     };
   }
 
-  // Both branches must carry it. Only prompt-commit-timeout was reachable in
-  // this file before, so the too-large branch could silently lose the report.
-  for (const [name, prompt, code] of [
-    ["commit timeout", "hello", "prompt-commit-timeout"],
-    ["too large", "x".repeat(50_000), "prompt-too-large"],
+  // Both prompt sizes must carry it, and both must report the same code.
+  // Upstream removed the truncation reclassification at a commit timeout: input
+  // was already dispatched, so calling a large prompt "too large" let the runner
+  // prepare an upload fallback and risk a second send for one allowance.
+  for (const [name, prompt] of [
+    ["commit timeout", "hello"],
+    ["a large prompt", "x".repeat(50_000)],
   ] as const) {
     test(`${name} carries the observation`, async () => {
       vi.useFakeTimers();
       try {
         const error = await rejectionFor(prompt, unanimousEvaluate());
-        expect(error.details).toMatchObject({ code, noCommitObserved: true });
+        expect(error.details).toMatchObject({
+          code: "prompt-commit-timeout",
+          noCommitObserved: true,
+        });
         expect(error.message).toMatch(/no turn was created/i);
         // classifyGleanFailure derives response_timeout from the PROSE, so the
         // appended sentence must not cost the class.

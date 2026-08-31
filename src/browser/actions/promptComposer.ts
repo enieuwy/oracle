@@ -13,8 +13,10 @@ import {
 } from "../conversationTurns.js";
 import { delay } from "../utils.js";
 import { logDomFailure } from "../domDebug.js";
+import { buildAttachmentNamePattern } from "./attachments.js";
 import { buildClickDispatcher } from "./domEvents.js";
 import { BrowserAutomationError } from "../../oracle/errors.js";
+import { buildAttachmentEvidenceExpression } from "./attachmentEvidence.js";
 
 const ENTER_KEY_EVENT = {
   key: "Enter",
@@ -274,6 +276,7 @@ export async function submitPrompt(
   deps: {
     runtime: ChromeClient["Runtime"];
     input: ChromeClient["Input"];
+    page?: ChromeClient["Page"];
     attachmentNames?: AttachmentReadyInput[];
     baselineTurns?: number | null;
     inputTimeoutMs?: number | null;
@@ -593,22 +596,14 @@ export async function submitPrompt(
     logger,
     deps?.attachmentNames,
     deps?.attachmentTimeoutMs,
+    deps?.page,
     markSubmissionAttempt,
   );
   if (!clicked) {
     logger("[browser] Dispatching prompt submit via Enter key");
     try {
       await markSubmissionAttempt();
-      await input.dispatchKeyEvent({
-        type: "keyDown",
-        ...ENTER_KEY_EVENT,
-        text: ENTER_KEY_TEXT,
-        unmodifiedText: ENTER_KEY_TEXT,
-      });
-      await input.dispatchKeyEvent({
-        type: "keyUp",
-        ...ENTER_KEY_EVENT,
-      });
+      await dispatchEnterKey(input);
     } catch (error) {
       if (error instanceof BrowserAutomationError && error.details?.code === "delivery-uncertain") {
         throw error;
@@ -633,6 +628,19 @@ export async function submitPrompt(
     logger,
     deps.baselineTurns ?? undefined,
   );
+}
+
+async function dispatchEnterKey(Input: ChromeClient["Input"]): Promise<void> {
+  await Input.dispatchKeyEvent({
+    type: "keyDown",
+    ...ENTER_KEY_EVENT,
+    text: ENTER_KEY_TEXT,
+    unmodifiedText: ENTER_KEY_TEXT,
+  });
+  await Input.dispatchKeyEvent({
+    type: "keyUp",
+    ...ENTER_KEY_EVENT,
+  });
 }
 
 export async function clearPromptComposer(Runtime: ChromeClient["Runtime"], logger: BrowserLogger) {
@@ -744,11 +752,12 @@ function buildAttachmentReadyExpression(
   const attachmentExpectations = attachmentNames.map((attachment) => {
     const name = typeof attachment === "string" ? attachment : attachment.name;
     const normalized = name.toLowerCase().replace(/\s+/g, " ").trim();
+    const generatedBundle = typeof attachment === "object" && attachment.generatedBundle === true;
     return {
       name: normalized,
       stem: normalized.replace(/\.[a-z0-9]{1,10}$/i, ""),
-      extension: normalized.match(/(\.[a-z0-9]{1,10})$/i)?.[1] ?? "",
-      generatedBundle: typeof attachment === "object" && attachment.generatedBundle === true,
+      namePattern: buildAttachmentNamePattern(normalized, generatedBundle)?.source ?? "",
+      generatedBundle,
     };
   });
   const namesLiteral = JSON.stringify(attachmentExpectations);
@@ -756,59 +765,14 @@ function buildAttachmentReadyExpression(
     const expected = ${namesLiteral};
     const sendSelectors = ${JSON.stringify(SEND_BUTTON_SELECTORS)};
     const normalize = (value) => String(value || '').toLowerCase().replace(/\\s+/g, ' ').trim();
-    const hasNameBoundary = (text, name) => {
-      if (!name) return false;
-      let from = 0;
-      while (from < text.length) {
-        const index = text.indexOf(name, from);
-        if (index === -1) return false;
-        const previous = text[index - 1] || '';
-        const next = text[index + name.length] || '';
-        const previousOk = !previous || !/[a-z0-9._-]/.test(previous);
-        const nextOk = !next || !/[a-z0-9._-]/.test(next);
-        if (previousOk && nextOk) return true;
-        from = index + name.length;
-      }
-      return false;
-    };
-    const hasBareStemBoundary = (text, stem) => {
-      if (!stem) return false;
-      let from = 0;
-      while (from < text.length) {
-        const index = text.indexOf(stem, from);
-        if (index === -1) return false;
-        const previous = text[index - 1] || '';
-        const next = text[index + stem.length] || '';
-        const previousOk = !previous || !/[a-z0-9._-]/.test(previous);
-        const nextOk = !next || !/[a-z0-9._(-]/.test(next);
-        if (previousOk && nextOk) return true;
-        from = index + stem.length;
-      }
-      return false;
-    };
-    const hasExtensionBoundary = (text, extension) => {
-      if (!extension) return false;
-      let from = 0;
-      while (from < text.length) {
-        const index = text.indexOf(extension, from);
-        if (index === -1) return false;
-        const next = text[index + extension.length] || '';
-        if (!next || !/[a-z0-9]/.test(next)) return true;
-        from = index + extension.length;
-      }
-      return false;
-    };
+
     const matchesExpected = (value, item) => {
       const text = normalize(value);
       if (!text) return false;
-      if (hasNameBoundary(text, item.name)) return true;
-      if (item.generatedBundle && hasBareStemBoundary(text, item.stem)) return true;
+      const namePattern = item.namePattern ? new RegExp(item.namePattern, 'iu') : null;
       if (
-        item.stem &&
-        item.stem.length >= 4 &&
-        item.extension &&
-        text.includes(item.stem + '(') &&
-        hasExtensionBoundary(text, item.extension)
+        namePattern &&
+        String(value || '').split('\\n').some((candidate) => namePattern.test(normalize(candidate)))
       ) {
         return true;
       }
@@ -913,7 +877,7 @@ function buildAttachmentReadyExpression(
       };
       pushAttrs(node);
       pushText(node);
-      return pieces.join(' ').toLowerCase();
+      return pieces.join('\\n').toLowerCase();
     };
     const collectLabelHaystack = (node) => {
       if (!node) return '';
@@ -926,7 +890,7 @@ function buildAttachmentReadyExpression(
       push(parent);
       const grandparent = parent?.parentElement;
       push(grandparent);
-      return pieces.join(' ').toLowerCase();
+      return pieces.join('\\n').toLowerCase();
     };
     const attachmentRoots = Array.from(new Set([composer])).filter(Boolean);
     const collectChipNodes = () => {
@@ -952,10 +916,11 @@ function buildAttachmentReadyExpression(
     };
     const chipNodes = collectChipNodes();
     const chipLabels = chipNodes.map((node) => collectLabelHaystack(node));
-
+    const uploadEvidence = ${buildAttachmentEvidenceExpression(attachmentExpectations.map((item) => item.name))};
     const chipsReady = (() => {
       const used = new Set();
-      return expected.every((item) => {
+      return expected.every((item, expectedIndex) => {
+        if (uploadEvidence[expectedIndex]) return true;
         const index = chipLabels.findIndex((label, candidateIndex) =>
           !used.has(candidateIndex) && matchesExpected(label, item),
         );
@@ -964,12 +929,13 @@ function buildAttachmentReadyExpression(
         return true;
       });
     })();
-    // File inputs are diagnostic only. They are not upload acknowledgement.
+    // File inputs are diagnostic only. They are not upload acknowledgement: the
+    // File objects there are the ones this process injected, so reading them back
+    // proves nothing about what ChatGPT accepted. Chip labels and the per-file
+    // upload receipts in uploadEvidence are the only acknowledgement, and counts
+    // or a generic Remove control never identify one distinct composer artifact
+    // per expected attachment.
     const inputsReady = false;
-    // Counts and generic Remove controls are diagnostic only. They do not identify
-    // one distinct composer artifact per expected attachment.
-    const removeAffordances = [];
-    const countReady = false;
     // Diagnostics only, and only when asked: the hot path polls this expression
     // every 150ms, so it must not pay for evidence nobody reads.
     const inputNames = ${detail}
@@ -981,7 +947,7 @@ function buildAttachmentReadyExpression(
       : [];
     const ready = chipsReady;
     return ${detail}
-      ? { ready, chipsReady, inputsReady, countReady, expected, chipLabels, inputNames, removeAffordances: removeAffordances.length }
+      ? { ready, chipsReady, inputsReady, expected, chipLabels, inputNames }
       : ready;
 
   })()`;
@@ -997,6 +963,7 @@ async function attemptSendButton(
   logger?: BrowserLogger,
   attachmentNames?: AttachmentReadyInput[],
   attachmentTimeoutMs?: number | null,
+  Page?: ChromeClient["Page"],
   onSubmissionAttempted?: () => Promise<void>,
 ): Promise<boolean> {
   const needAttachment = Array.isArray(attachmentNames) && attachmentNames.length > 0;
@@ -1061,12 +1028,23 @@ async function attemptSendButton(
       const hasText = Boolean(((composer && (composer.value ?? composer.textContent)) || '').trim());
       return { status: 'missing', diag: { rejected, nearby, hasText } };
     }
-    button.scrollIntoView({ block: 'center', inline: 'center' });
     const rect = button.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
-      return { status: 'point', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      // Scrolling an already-visible composer can trigger ChatGPT's layout snap.
+      // If scrolling is necessary, discard these coordinates and measure later.
+      if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+        button.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        return { status: 'settling' };
+      }
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !button.contains(hit)) return { status: 'settling' };
+      return { status: 'point', x, y };
     }
-    // Persist submission_attempted before any DOM click evaluation.
+    // Last-resort fallback for unusual DOMs where the button is visible but has no
+    // useful rect. This probe NEVER clicks: the submission-attempt latch must be
+    // persisted before any click, so the click is issued from the caller instead.
     return { status: 'dom-click' };
   })()`;
 
@@ -1075,6 +1053,9 @@ async function attemptSendButton(
   // shorter historical deadline.
   const timeoutMs = sendButtonTimeoutMs(attachmentNames, attachmentTimeoutMs);
   const deadline = Date.now() + timeoutMs;
+  let previousPoint: { x: number; y: number } | undefined;
+  let activated = false;
+  let foundButton = false;
   let lastDiag: unknown = null;
   while (Date.now() < deadline) {
     const now = Date.now();
@@ -1094,18 +1075,43 @@ async function attemptSendButton(
         continue;
       }
     }
+    // Activating the target can trigger a final compositor/layout pass. Do it before
+    // measuring the button so the trusted click never uses stale coordinates.
+    if (!activated) {
+      await activatePageForTrustedInput(Page, logger);
+      activated = true;
+    }
     const { result } = await Runtime.evaluate({ expression: script, returnByValue: true });
     const value = result.value as
-      | { status?: "dom-click" | "missing" | "point"; x?: number; y?: number; diag?: unknown }
+      | {
+          status?: "dom-click" | "missing" | "point" | "settling";
+          x?: number;
+          y?: number;
+          diag?: unknown;
+        }
       | string
       | undefined;
     const status = typeof value === "string" ? value : value?.status;
+    if (status === "point" || status === "settling") foundButton = true;
     if (
       status === "point" &&
       typeof value === "object" &&
       typeof value.x === "number" &&
       typeof value.y === "number"
     ) {
+      // A measured point is only trusted once it repeats within a pixel. Attachment
+      // previews and a large staged prompt both resize the composer, and a trusted
+      // click at stale coordinates misses the button while leaving the prompt in
+      // place - a send that silently never happens.
+      if (
+        !previousPoint ||
+        Math.abs(previousPoint.x - value.x) > 1 ||
+        Math.abs(previousPoint.y - value.y) > 1
+      ) {
+        previousPoint = { x: value.x, y: value.y };
+        await delay(150);
+        continue;
+      }
       logger?.("[browser] Dispatching prompt submit via send button");
       try {
         await onSubmissionAttempted?.();
@@ -1155,6 +1161,7 @@ async function attemptSendButton(
       await delay(150);
       continue;
     }
+    previousPoint = undefined;
     await delay(100);
   }
   if (Array.isArray(attachmentNames) && attachmentNames.length > 0) {
@@ -1182,7 +1189,27 @@ async function attemptSendButton(
       },
     );
   }
+  if (foundButton) {
+    throw new BrowserAutomationError("Send button did not settle before input timeout.", {
+      stage: "submit-prompt",
+      code: "send-button-unstable",
+    });
+  }
   return false;
+}
+
+async function activatePageForTrustedInput(
+  Page: ChromeClient["Page"] | undefined,
+  logger?: BrowserLogger,
+): Promise<void> {
+  if (!Page || typeof Page.bringToFront !== "function") {
+    return;
+  }
+  await Page.bringToFront().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    logger?.(`[browser] Could not bring ChatGPT target to front before trusted click: ${message}`);
+  });
+  await delay(150);
 }
 
 async function clickTrustedPoint(
@@ -1387,19 +1414,8 @@ async function verifyPromptCommitted(
   const observation = noCommitObserved
     ? " No turn was created and the composer still held the prompt when checked, so it may never have been sent - recover the session before assuming the request was spent."
     : "";
-  if (prompt.trim().length >= 50_000) {
-    throw new BrowserAutomationError(
-      `Prompt did not appear in conversation before timeout (likely too large).${observation}`,
-      {
-        stage: "submit-prompt",
-        code: "prompt-too-large",
-        promptLength: prompt.trim().length,
-        timeoutMs,
-        commitProbe: probe ? summarizeCommitProbe(probe) : undefined,
-        noCommitObserved,
-      },
-    );
-  }
+  // Input was already dispatched. Even a large staged prompt may commit late;
+  // classifying this as truncation would let the runner submit an upload fallback.
   throw new BrowserAutomationError(
     `Prompt did not appear in conversation before timeout (send may have failed).${observation}`,
     {

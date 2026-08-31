@@ -248,7 +248,7 @@ describe("browser automation expressions", () => {
       "location",
       `return ${expression};`,
     )(document, FakeElement, { href: "https://chatgpt.com/c/conv-123" }) as {
-      attachmentLabels?: string[];
+      text?: string;
       hasAttachmentUi?: boolean;
       promptMatches?: boolean;
     };
@@ -257,8 +257,8 @@ describe("browser automation expressions", () => {
       hasAttachmentUi: true,
       promptMatches: true,
     });
-    expect(result.attachmentLabels).toContainEqual(
-      expect.stringContaining(stagedName.toLowerCase()),
-    );
+    // The tile carries no attachment test id, so the filename has to be visible in
+    // the turn's own text haystack for the send-side checks to match it at all.
+    expect(result.text).toContain(stagedName.toLowerCase());
   });
 });
