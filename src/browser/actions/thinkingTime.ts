@@ -571,6 +571,42 @@ function buildThinkingTimeExpression(
         items,
       };
     };
+    // The direct-slider layout fails closed on an announced range it does not
+    // recognise (see selectDirectEffortSlider). Without the range in the
+    // diagnostic, that refusal is indistinguishable from a missing control, so
+    // report the slider's own contract whenever a selection could not be proven.
+    const describeEffortSlider = () => {
+      try {
+        const view = document.querySelector('[data-model-selection-view="true"]');
+        const simple = view?.querySelector?.(
+          '[data-testid="composer-model-picker-slider-simple-view"]',
+        );
+        if (!simple) return { present: false };
+        const slider = simple.querySelector('[data-model-reasoning-effort-slider]');
+        const control = slider?.closest?.('[role="menuitem"]');
+        const thumb = slider?.querySelector?.('[role="slider"]');
+        return {
+          present: true,
+          dataActive: simple.getAttribute('data-active'),
+          simpleVisible: isVisible(simple),
+          sliderFound: Boolean(slider),
+          controlFound: Boolean(control),
+          controlVisible: control ? isVisible(control) : null,
+          thumbFound: Boolean(thumb),
+          valueMin: thumb?.getAttribute?.('aria-valuemin') ?? null,
+          valueMax: thumb?.getAttribute?.('aria-valuemax') ?? null,
+          valueNow: thumb?.getAttribute?.('aria-valuenow') ?? null,
+          valueText: redactDiagnosticText(thumb?.getAttribute?.('aria-valuetext'), 60),
+          describedTexts: (control ? describedIds(control) : [])
+            .slice(0, 8)
+            .map((id) =>
+              redactDiagnosticText(document.getElementById?.(id)?.textContent ?? null, 60),
+            ),
+        };
+      } catch (err) {
+        return { error: redactDiagnosticText(err && err.message ? err.message : err) };
+      }
+    };
     const collectPickerDiagnostic = () => {
       try {
         const trailings = findTrailingButtons();
@@ -595,6 +631,7 @@ function buildThinkingTimeExpression(
           modelSwitcher: switchers.slice(0, 12).map(describeNode),
           menuCount: menus.length,
           menus: menus.slice(0, 4).map(describeMenu),
+          effortSlider: describeEffortSlider(),
         };
       } catch (err) {
         return { error: redactDiagnosticText(err && err.message ? err.message : err) };
@@ -1154,6 +1191,16 @@ function buildThinkingTimeExpression(
       return null;
     };
 
+    // The slider's announced range decides which tiers exist on it. A later
+    // rollout moved Pro off the slider and into the Advanced view as a model
+    // radio, which drops the range from five positions to four. Keyed by
+    // aria-valuemax so an unrecognised range still fails closed rather than
+    // letting a numeric guess stand in for proof.
+    const SLIDER_LEVELS_BY_MAX = {
+      4: ['light', 'standard', 'extended', 'extra-high', 'pro'],
+      3: ['light', 'standard', 'extended', 'extra-high'],
+    };
+
     // The direct-slider rollout removes the Effort submenu entirely. Its keyboard
     // owner announces the actual tier via aria-describedby; neither the pill nor
     // the slider's maximum position alone proves that Pro was selected.
@@ -1169,25 +1216,29 @@ function buildThinkingTimeExpression(
         const control = slider?.closest?.('[role="menuitem"]');
         const thumb = slider?.querySelector?.('[role="slider"]');
         if (!control || !thumb || !isVisible(control)) return null;
-        const levels = ['light', 'standard', 'extended', 'extra-high', 'pro'];
+        const levels = SLIDER_LEVELS_BY_MAX[thumb.getAttribute('aria-valuemax')];
+        if (thumb.getAttribute('aria-valuemin') !== '0' || !levels) return null;
         const labels = describedIds(control)
           .map((id) => (document.getElementById?.(id)?.textContent ?? '').split(/[,，]/)[0].trim())
           .filter((label) => levels.some((level) => TARGET_LEVEL_TOKENS[level].some((token) => normalize(token) === normalize(label))));
         if (labels.length !== 1) return null;
         const label = labels[0];
         const index = levels.findIndex((level) => TARGET_LEVEL_TOKENS[level].some((token) => normalize(token) === normalize(label)));
-        // This adapter owns the observed five-tier layout only. A different range
-        // or contradictory announcement must not turn a numeric guess into proof.
-        if (thumb.getAttribute('aria-valuemin') !== '0' || thumb.getAttribute('aria-valuemax') !== '4' ||
-            thumb.getAttribute('aria-valuenow') !== String(index)) return null;
-        return { control, label, index, level: levels[index] };
+        // A contradictory announcement must not turn a numeric guess into proof.
+        if (thumb.getAttribute('aria-valuenow') !== String(index)) return null;
+        return { control, label, index, level: levels[index], levels };
       };
       let current = resolve();
       const finish = (result) => { closeOpenMenus(); return result; };
       if (!current) return finish(failure('selection-unverified'));
       // Preserve the legacy Pro-model + extended contract on unified pickers.
       const target = TARGET_MODEL_KIND === 'pro' && TARGET_LEVEL === 'extended' ? 'pro' : TARGET_LEVEL;
-      const targetIndex = ['light', 'standard', 'extended', 'extra-high', 'pro'].indexOf(target);
+      // Pro is absent from the four-position range, where it is a model radio
+      // instead. Decline the layout so the strategies that own that control
+      // report its real state (including a rate-limited row) rather than
+      // refusing here as an unverified slider selection.
+      if (target === 'pro' && !current.levels.includes('pro')) return null;
+      const targetIndex = current.levels.indexOf(target);
       if (targetIndex < 0) {
         if (TARGET_IS_GPT56_MODEL && TARGET_LEVEL === 'heavy' && current.level === 'pro') {
           return finish({ status: 'already-selected', label: current.label });
