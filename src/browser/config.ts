@@ -54,6 +54,7 @@ export const DEFAULT_BROWSER_CONFIG: ResolvedBrowserConfig = {
   inlineCookies: null,
   inlineCookiesSource: null,
   headless: false,
+  nonInteractive: false,
   keepBrowser: false,
   hideWindow: false,
   noFocus: false,
@@ -138,6 +139,7 @@ export function resolveBrowserConfig(
     inlineCookies: config?.inlineCookies ?? DEFAULT_BROWSER_CONFIG.inlineCookies,
     inlineCookiesSource: config?.inlineCookiesSource ?? DEFAULT_BROWSER_CONFIG.inlineCookiesSource,
     headless: config?.headless ?? DEFAULT_BROWSER_CONFIG.headless,
+    nonInteractive: config?.nonInteractive ?? DEFAULT_BROWSER_CONFIG.nonInteractive,
     keepBrowser: config?.keepBrowser ?? DEFAULT_BROWSER_CONFIG.keepBrowser,
     hideWindow: config?.hideWindow ?? DEFAULT_BROWSER_CONFIG.hideWindow,
     noFocus: resolveBrowserNoFocus(config),
@@ -164,8 +166,7 @@ export function resolveBrowserConfig(
       config?.captureProviderNative ?? DEFAULT_BROWSER_CONFIG.captureProviderNative,
     manualLogin,
     manualLoginProfileDir: manualLogin ? resolvedProfileDir : null,
-    manualLoginCookieSync:
-      config?.manualLoginCookieSync ?? DEFAULT_BROWSER_CONFIG.manualLoginCookieSync,
+    manualLoginCookieSync: config?.manualLoginCookieSync ?? Boolean(config?.inlineCookies?.length),
   };
 }
 

@@ -322,6 +322,26 @@ export async function hasOtherActiveBrowserTabLeases(
     return active.some((lease) => lease.id !== leaseId);
   });
 }
+export async function countActiveBrowserTabLeases(
+  profileDir: string,
+  options: { excludeLeaseId?: string; staleMs?: number; now?: () => number } = {},
+): Promise<number> {
+  const now = options.now ?? Date.now;
+  const staleMs = Math.max(60_000, options.staleMs ?? DEFAULT_STALE_MS);
+  return withRegistryLock(profileDir, async () => {
+    const registry = await readRegistry(profileDir);
+    const active = await pruneStaleLeases(registry.leases, {
+      nowMs: now(),
+      staleMs,
+      isProcessAlive,
+      readProcessStartTimeMs,
+    });
+    if (active.length !== registry.leases.length) {
+      await writeRegistry(profileDir, { version: 1, leases: active });
+    }
+    return active.filter((lease) => lease.id !== options.excludeLeaseId).length;
+  });
+}
 
 export async function hasActiveBrowserTargetLease(
   profileDir: string,

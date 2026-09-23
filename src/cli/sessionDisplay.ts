@@ -5,6 +5,7 @@ import type {
   SessionMetadata,
   SessionTransportMetadata,
   SessionUserErrorMetadata,
+  BrowserSessionConfig,
 } from "../sessionStore.js";
 import type { OracleResponseMetadata } from "../oracle.js";
 import { renderMarkdownAnsi } from "./markdownRenderer.js";
@@ -233,6 +234,12 @@ export interface AttachSessionOptions {
   model?: string;
   /** Propagate a terminal worker failure through the attached CLI process. */
   propagateFailure?: boolean;
+  /**
+   * Overlaid onto the stored browser config before any relaunch-to-recover attempt, so
+   * `--glean-profile-dir` / `--glean-inline-cookies-stdin` on the session command actually
+   * authenticate the recovery browser instead of relaunching an unauthenticated one.
+   */
+  browserOverrides?: Partial<BrowserSessionConfig>;
 }
 
 type LiveRenderState = {
@@ -320,6 +327,12 @@ export async function attachSession(
       completedDeepResearchPlaceholder ||
       (runtime?.controllerPid && !controllerAlive));
 
+  // Overlay any --glean-profile-dir / --glean-inline-cookies-stdin overrides onto the stored
+  // browser config so the recovery relaunch below authenticates instead of opening a bare browser.
+  const recoveryBrowserConfig = options?.browserOverrides
+    ? { ...metadata.browser?.config, ...options.browserOverrides }
+    : metadata.browser?.config;
+
   if (canReattach) {
     const portInfo = runtime?.chromePort ? `port ${runtime.chromePort}` : "unknown port";
     const urlInfo = runtime?.tabUrl ? `url=${runtime.tabUrl}` : "url=unknown";
@@ -331,7 +344,7 @@ export async function attachSession(
     try {
       const result = await resumeBrowserSession(
         runtime as NonNullable<typeof runtime>,
-        metadata.browser?.config,
+        recoveryBrowserConfig,
         Object.assign(
           ((message?: string) => {
             if (message) {

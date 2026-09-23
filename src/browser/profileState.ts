@@ -1,8 +1,9 @@
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { countActiveBrowserTabLeases } from "./tabLeaseRegistry.js";
 import { delay } from "./utils.js";
 import { formatWebSocketHost } from "./detect.js";
 
@@ -16,6 +17,9 @@ const DEVTOOLS_ACTIVE_PORT_RELATIVE_PATHS = [
 
 const CHROME_PID_FILENAME = "chrome.pid";
 const ORACLE_PROFILE_LOCK_FILENAME = "oracle-automation.lock";
+const CHROME_OWNER_FILENAME = "oracle-owner.json";
+const CHROME_OWNER_RECORD_LOCK_DIRNAME = "oracle-owner-record.lock";
+const OWNER_RECORD_LOCK_TIMEOUT_MS = 10_000;
 
 const execFileAsync = promisify(execFile);
 let ownProcessStartTime: Promise<number | null> | undefined;
@@ -77,6 +81,403 @@ export async function writeChromePid(userDataDir: string, pid: number): Promise<
   }
 }
 
+// A ChromeOwnerRecord is Oracle's proof of exclusive local-Chrome ownership,
+// written once a launch's DevTools port is reachable and read back by both
+// Oracle (before signalling anything) and glean's own reaper (which must
+// never terminate a browser another controller or tab lease still owns).
+// On-disk keys are snake_case: this file is a cross-repo contract with
+// glean's Go reaper, which reads it directly without an Oracle dependency.
+export interface ChromeOwnerRecord {
+  pid: number;
+  pgid: number;
+  executable: string;
+  profileDir: string;
+  generation: string;
+  birth: string;
+  controllerAlive: boolean;
+  leaseCount: number;
+  updatedAt: string;
+}
+
+interface ChromeOwnerRecordFile {
+  version: 1;
+  pid: number;
+  pgid: number;
+  executable: string;
+  profile_dir: string;
+  generation: string;
+  birth: string;
+  controller_alive: boolean;
+  lease_count: number;
+  updated_at: string;
+}
+
+function chromeOwnerRecordPath(userDataDir: string): string {
+  return path.join(userDataDir, CHROME_OWNER_FILENAME);
+}
+
+function toOwnerRecordFile(record: ChromeOwnerRecord): ChromeOwnerRecordFile {
+  return {
+    version: 1,
+    pid: record.pid,
+    pgid: record.pgid,
+    executable: record.executable,
+    profile_dir: record.profileDir,
+    generation: record.generation,
+    birth: record.birth,
+    controller_alive: record.controllerAlive,
+    lease_count: record.leaseCount,
+    updated_at: record.updatedAt,
+  };
+}
+
+function parseChromeOwnerRecordFile(payload: string): ChromeOwnerRecord | null {
+  let parsed: Partial<ChromeOwnerRecordFile>;
+  try {
+    parsed = JSON.parse(payload) as Partial<ChromeOwnerRecordFile>;
+  } catch {
+    return null;
+  }
+  if (
+    parsed.version !== 1 ||
+    typeof parsed.pid !== "number" ||
+    !Number.isFinite(parsed.pid) ||
+    parsed.pid <= 0 ||
+    typeof parsed.pgid !== "number" ||
+    !Number.isFinite(parsed.pgid) ||
+    parsed.pgid <= 0 ||
+    typeof parsed.executable !== "string" ||
+    !parsed.executable ||
+    typeof parsed.profile_dir !== "string" ||
+    !parsed.profile_dir ||
+    typeof parsed.generation !== "string" ||
+    !parsed.generation ||
+    typeof parsed.birth !== "string" ||
+    !parsed.birth ||
+    typeof parsed.controller_alive !== "boolean" ||
+    typeof parsed.lease_count !== "number" ||
+    !Number.isFinite(parsed.lease_count) ||
+    parsed.lease_count < 0 ||
+    typeof parsed.updated_at !== "string" ||
+    !parsed.updated_at
+  ) {
+    return null;
+  }
+  return {
+    pid: parsed.pid,
+    pgid: parsed.pgid,
+    executable: parsed.executable,
+    profileDir: parsed.profile_dir,
+    generation: parsed.generation,
+    birth: parsed.birth,
+    controllerAlive: parsed.controller_alive,
+    leaseCount: parsed.lease_count,
+    updatedAt: parsed.updated_at,
+  };
+}
+
+async function withChromeOwnerRecordLock<T>(
+  userDataDir: string,
+  callback: () => Promise<T>,
+): Promise<T> {
+  const lockPath = path.join(userDataDir, CHROME_OWNER_RECORD_LOCK_DIRNAME);
+  const startedAt = Date.now();
+  await mkdir(userDataDir, { recursive: true });
+  for (;;) {
+    try {
+      await mkdir(lockPath);
+      break;
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof error.code === "string"
+          ? error.code
+          : null;
+      if (code !== "EEXIST") throw error;
+      if (Date.now() - startedAt >= OWNER_RECORD_LOCK_TIMEOUT_MS) {
+        await rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      await delay(10);
+    }
+  }
+  try {
+    return await callback();
+  } finally {
+    await rm(lockPath, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function writeChromeOwnerRecordUnlocked(
+  userDataDir: string,
+  record: ChromeOwnerRecord,
+): Promise<void> {
+  const recordPath = chromeOwnerRecordPath(userDataDir);
+  const temporaryPath = `${recordPath}.${process.pid}.${randomUUID()}.tmp`;
+  await mkdir(path.dirname(recordPath), { recursive: true });
+  try {
+    // The reaper treats a missing or malformed record as permission to kill a
+    // browser. A direct write can expose a torn JSON document during a crash
+    // or concurrent read, so replace the complete payload with rename.
+    await writeFile(temporaryPath, JSON.stringify(toOwnerRecordFile(record)), "utf8");
+    await rename(temporaryPath, recordPath);
+  } finally {
+    await rm(temporaryPath, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function writeChromeOwnerRecord(
+  userDataDir: string,
+  record: ChromeOwnerRecord,
+): Promise<void> {
+  try {
+    await withChromeOwnerRecordLock(userDataDir, () =>
+      writeChromeOwnerRecordUnlocked(userDataDir, record),
+    );
+  } catch {
+    // best effort
+  }
+}
+
+export async function readChromeOwnerRecord(
+  userDataDir: string,
+): Promise<ChromeOwnerRecord | null> {
+  try {
+    const raw = await readFile(chromeOwnerRecordPath(userDataDir), "utf8");
+    return parseChromeOwnerRecordFile(raw);
+  } catch {
+    return null;
+  }
+}
+
+// Patches only the heartbeat fields (controllerAlive/leaseCount/updatedAt),
+// preserving the identity fields a verifier compares against. The dedicated
+// record lock is intentional: finalizers can already hold the profile lock,
+// so taking that lock here would deadlock teardown.
+export async function updateChromeOwnerLeaseState(
+  userDataDir: string,
+  patch: { controllerAlive: boolean; leaseCount: number },
+): Promise<void> {
+  try {
+    await withChromeOwnerRecordLock(userDataDir, async () => {
+      const existing = await readChromeOwnerRecord(userDataDir);
+      if (!existing) return;
+      await writeChromeOwnerRecordUnlocked(userDataDir, {
+        ...existing,
+        controllerAlive: patch.controllerAlive,
+        leaseCount: patch.leaseCount,
+        updatedAt: new Date().toISOString(),
+      });
+    });
+  } catch {
+    // best effort
+  }
+}
+
+export async function publishChromeOwnerLeaseAcquired(userDataDir: string): Promise<void> {
+  const leaseCount = await countActiveBrowserTabLeases(userDataDir);
+  await updateChromeOwnerLeaseState(userDataDir, {
+    controllerAlive: leaseCount > 0,
+    leaseCount,
+  });
+}
+
+export async function publishChromeOwnerLeaseReleased(
+  userDataDir: string,
+  releasingLeaseId?: string,
+  keepBrowser = false,
+): Promise<void> {
+  const leaseCount = await countActiveBrowserTabLeases(userDataDir, {
+    excludeLeaseId: releasingLeaseId,
+  });
+  await updateChromeOwnerLeaseState(userDataDir, {
+    controllerAlive: keepBrowser || leaseCount > 0,
+    leaseCount,
+  });
+}
+
+export async function removeChromeOwnerRecord(userDataDir: string): Promise<void> {
+  try {
+    await withChromeOwnerRecordLock(userDataDir, () =>
+      rm(chromeOwnerRecordPath(userDataDir), { force: true }),
+    );
+  } catch {
+    // best effort
+  }
+}
+
+export async function readProcessGroupId(pid: number): Promise<number | null> {
+  if (process.platform === "win32") return null;
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "pgid=", "-p", String(Math.trunc(pid))]);
+    const pgid = Number.parseInt(String(stdout ?? "").trim(), 10);
+    return Number.isFinite(pgid) && pgid > 0 ? pgid : null;
+  } catch {
+    return null;
+  }
+}
+
+// Best-effort process birth marker: the raw, trimmed `ps -o lstart=` string
+// for pid. Stable across repeated queries for the same process and distinct
+// (at second resolution) across processes, so together with pgid/executable
+// it gates against a reused pid impersonating a prior owner.
+export async function readProcessBirth(pid: number): Promise<string | null> {
+  if (process.platform === "win32") return null;
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(Math.trunc(pid))]);
+    const birth = String(stdout ?? "").trim();
+    return birth || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listProcessGroupPids(pgid: number): Promise<number[]> {
+  if (process.platform === "win32") return [];
+  try {
+    const { stdout } = await execFileAsync("ps", ["-e", "-o", "pid=,pgid="], {
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const pids: number[] = [];
+    for (const line of String(stdout ?? "").split("\n")) {
+      const match = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (!match) continue;
+      const pid = Number.parseInt(match[1] ?? "", 10);
+      const group = Number.parseInt(match[2] ?? "", 10);
+      if (Number.isFinite(pid) && group === pgid) pids.push(pid);
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
+export interface ChromeProcessInspectionDeps {
+  isProcessAlive?: (pid: number) => boolean;
+  readProcessGroupId?: (pid: number) => Promise<number | null>;
+  readProcessBirth?: (pid: number) => Promise<string | null>;
+  readProcessCommand?: (pid: number) => Promise<string | null>;
+  listProcessGroupPids?: (pgid: number) => Promise<number[]>;
+}
+
+// "verified": the live process at record.pid is, right now, the exact
+// process we launched (pgid + birth + executable + profileDir all match).
+// "dead": the leader pid is not alive; a lingering leader-exits-first
+// descendant may still share record.pgid, so this is not yet proof the
+// whole owned process group is gone (see terminateBrowserFromProfile).
+// "mismatch": the pid is alive but under a different identity — a pid is
+// never reused while its original owner is still alive, so this is proof
+// our owned process already exited, but the current occupant must never be
+// signalled (avoids the numeric-pid-equality trap of a reused pid).
+export type ChromeOwnerVerification = "verified" | "dead" | "mismatch";
+
+export async function verifyLiveChromeOwnerIdentity(
+  record: Pick<ChromeOwnerRecord, "pid" | "pgid" | "executable" | "profileDir" | "birth">,
+  deps: ChromeProcessInspectionDeps = {},
+): Promise<ChromeOwnerVerification> {
+  const alive = deps.isProcessAlive ?? isProcessAlive;
+  if (!alive(record.pid)) return "dead";
+  const getPgid = deps.readProcessGroupId ?? readProcessGroupId;
+  const getBirth = deps.readProcessBirth ?? readProcessBirth;
+  const getCommand = deps.readProcessCommand ?? readProcessCommand;
+  const [pgid, birth, command] = await Promise.all([
+    getPgid(record.pid),
+    getBirth(record.pid),
+    getCommand(record.pid),
+  ]);
+  const identityMatches =
+    pgid !== null &&
+    pgid === record.pgid &&
+    birth !== null &&
+    birth === record.birth &&
+    Boolean(command) &&
+    command !== null &&
+    command.includes(record.executable) &&
+    command.includes(record.profileDir);
+  return identityMatches ? "verified" : "mismatch";
+}
+
+export async function pollProcessGroupGone(
+  pgid: number,
+  timeoutMs: number,
+  deps: ChromeProcessInspectionDeps = {},
+): Promise<boolean> {
+  const listGroup = deps.listProcessGroupPids ?? listProcessGroupPids;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const remaining = await listGroup(pgid);
+    if (remaining.length === 0) return true;
+    if (Date.now() >= deadline) return false;
+    await delay(Math.min(50, Math.max(0, deadline - Date.now())));
+  }
+}
+
+// Signals the owned process group only after verifying that Chrome leads its
+// own group and that group is not ours. If that invariant cannot be proven,
+// signals the already identity-verified leader alone and retains the group
+// polling check so unsafe descendants are never mistaken for clean shutdown.
+export async function terminateOwnedProcessGroup(
+  record: Pick<ChromeOwnerRecord, "pid" | "pgid">,
+  logger?: ProfileStateLogger,
+  options: { gracefulTimeoutMs?: number; killTimeoutMs?: number } = {},
+  deps: ChromeProcessInspectionDeps = {},
+): Promise<boolean> {
+  const alive = deps.isProcessAlive ?? isProcessAlive;
+  const listGroup = deps.listProcessGroupPids ?? listProcessGroupPids;
+  const getPgid = deps.readProcessGroupId ?? readProcessGroupId;
+  let processGroup = process.platform === "win32" ? record.pid : -record.pgid;
+  if (process.platform !== "win32") {
+    const members = await listGroup(record.pgid);
+    if (members.length === 0) return true;
+    const probePid = alive(record.pid) ? record.pid : members.find((pid) => pid !== process.pid);
+    const [resolvedPgid, ownPgid] = await Promise.all([
+      probePid === undefined ? Promise.resolve(null) : getPgid(probePid),
+      getPgid(process.pid),
+    ]);
+    const safeGroup =
+      record.pgid === record.pid &&
+      resolvedPgid === record.pid &&
+      ownPgid !== null &&
+      ownPgid !== resolvedPgid;
+    if (!safeGroup) {
+      logger?.(
+        `Chrome process group ${record.pgid} failed the leader-group safety check; signalling verified leader ${record.pid} only`,
+      );
+      processGroup = record.pid;
+    }
+  }
+  const waitForGone = async (timeoutMs: number): Promise<boolean> => {
+    if (process.platform === "win32") {
+      const deadline = Date.now() + timeoutMs;
+      while (alive(record.pid) && Date.now() < deadline) {
+        await delay(50);
+      }
+      return !alive(record.pid);
+    }
+    return pollProcessGroupGone(record.pgid, timeoutMs, deps);
+  };
+  let signalled = false;
+  try {
+    process.kill(processGroup, "SIGTERM");
+    signalled = true;
+  } catch {
+    // Already gone between the liveness check and the signal.
+  }
+  if (await waitForGone(options.gracefulTimeoutMs ?? 500)) {
+    return true;
+  }
+  try {
+    process.kill(processGroup, "SIGKILL");
+    signalled = true;
+  } catch {
+    // Best effort; the poll below still verifies liveness.
+  }
+  const finalGone = await waitForGone(options.killTimeoutMs ?? 500);
+  if (!finalGone) {
+    logger?.(`Process group ${record.pgid} still has live members after SIGKILL`);
+  }
+  return finalGone && signalled;
+}
+
 export interface RunningChromeDebugTarget {
   pid: number;
   port: number;
@@ -135,6 +536,29 @@ export async function terminateRecordedChromeForProfile(
   if (!pid || !isProcessAlive(pid)) {
     return false;
   }
+  const record = await readChromeOwnerRecord(userDataDir);
+  if (record && record.pid === pid) {
+    const verification = await verifyLiveChromeOwnerIdentity(record);
+    if (verification === "mismatch") {
+      logger?.(
+        `Recorded Chrome pid ${pid} no longer matches its persisted identity for ${userDataDir}; refusing to signal a possibly reused pid`,
+      );
+      return false;
+    }
+    // "dead" here still runs the group-signal pass: the leader already
+    // exited, but a leader-exits-first descendant can still share pgid, and
+    // kill(-pgid, …) reaches it without needing the leader to be alive.
+    const killed = await terminateOwnedProcessGroup(record, logger);
+    logger?.(
+      killed
+        ? `Terminated shared manual-login Chrome pid ${pid} (process group ${record.pgid})`
+        : `Failed to fully terminate Chrome process group ${record.pgid} for pid ${pid}`,
+    );
+    return killed;
+  }
+  // No persisted identity (or it no longer matches chrome.pid): fall back to
+  // the coarser single-pid command-line check for profiles predating the
+  // owner record.
   let command = await readProcessCommand(pid);
   if (command === null && isProcessAlive(pid)) {
     // A failed process query is not evidence of a different owner; retry the read once.

@@ -9,6 +9,9 @@ interface PromptCheckOptions {
   renderMarkdown?: boolean;
   preview?: boolean | string;
   dryRun?: boolean;
+  gleanCapabilities?: boolean;
+  gleanLogin?: boolean;
+  gleanSession?: boolean;
 }
 
 /**
@@ -26,6 +29,9 @@ export function shouldRequirePrompt(rawArgs: string[], options: PromptCheckOptio
     options.debugHelp ||
     options.route ||
     options.preflight ||
+    options.gleanCapabilities ||
+    options.gleanLogin ||
+    options.gleanSession ||
     firstArg === "status" ||
     firstArg === "session",
   );

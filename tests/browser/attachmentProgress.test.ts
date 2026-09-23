@@ -120,9 +120,14 @@ function fixture(progress: FakeElement, outside = false) {
     new FakeInputElement([{ name: "a.txt" }, { name: "b.txt" }]),
     ...["a.txt", "b.txt"].map(
       (name) =>
-        new FakeElement("div", { "data-testid": "attachment-chip" }, [
-          new FakeElement("button", { "aria-label": `Remove file: ${name}` }),
-        ]),
+        // The fork acknowledges an upload only by a labelled chip, never by the
+        // file input it filled itself, so each chip shows its file name.
+        new FakeElement(
+          "div",
+          { "data-testid": "attachment-chip" },
+          [new FakeElement("button", { "aria-label": `Remove file: ${name}` })],
+          name,
+        ),
     ),
     new FakeElement("button", { "data-testid": "send-button" }),
   ]);

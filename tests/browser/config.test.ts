@@ -76,6 +76,21 @@ describe("resolveBrowserConfig", () => {
     expect(resolved.archiveConversations).toBe("never");
   });
 
+  test("enables manual profile cookie sync for inline cookie sessions", () => {
+    const resolved = resolveBrowserConfig({
+      manualLogin: true,
+      inlineCookies: [{ name: "__Secure-next-auth.session-token", value: "token" }],
+    });
+    expect(resolved.manualLoginCookieSync).toBe(true);
+    expect(
+      resolveBrowserConfig({
+        manualLogin: true,
+        inlineCookies: [{ name: "session", value: "token" }],
+        manualLoginCookieSync: false,
+      }).manualLoginCookieSync,
+    ).toBe(false);
+  });
+
   test("allows temporary chat URLs when desiredModel is Pro", () => {
     const resolved = resolveBrowserConfig({
       url: "https://chatgpt.com/?temporary-chat=true",

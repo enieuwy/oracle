@@ -18,24 +18,40 @@ import { BrowserAutomationError } from "../../oracle/errors.js";
 // --verbose. Loosely typed: the shape is whatever the injected probe returns.
 type ThinkingTimePickerDiagnostic = Record<string, unknown>;
 
-type ThinkingTimeOutcome = (
-  | { status: "already-selected"; label?: string | null }
-  | { status: "switched"; label?: string | null }
-  | {
-      status: "option-disabled";
-      label?: string | null;
-      notice?: string | null;
-      diagnostic?: ThinkingTimePickerDiagnostic;
-    }
-  | { status: "chip-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
-  | { status: "menu-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
-  | { status: "option-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
-  | { status: "selection-unverified"; diagnostic?: ThinkingTimePickerDiagnostic }
-  | {
-      status: "model-kind-not-found";
-      diagnostic?: ThinkingTimePickerDiagnostic;
-    }
-) & { modelKind?: string | null };
+type ThinkingTimeOutcome =
+  // A claimed success carries evidence too when the caller demanded attestation:
+  // "already selected" is the one answer that can silently cost a request at the
+  // wrong tier, and it used to be unfalsifiable after the fact.
+  (
+    | {
+        status: "already-selected";
+        label?: string | null;
+        diagnostic?: ThinkingTimePickerDiagnostic;
+        matched?: unknown;
+        pillLabel?: string | null;
+      }
+    | {
+        status: "switched";
+        label?: string | null;
+        diagnostic?: ThinkingTimePickerDiagnostic;
+        matched?: unknown;
+        pillLabel?: string | null;
+      }
+    | {
+        status: "option-disabled";
+        label?: string | null;
+        notice?: string | null;
+        diagnostic?: ThinkingTimePickerDiagnostic;
+      }
+    | { status: "chip-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
+    | { status: "menu-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
+    | { status: "option-not-found"; diagnostic?: ThinkingTimePickerDiagnostic }
+    | { status: "selection-unverified"; diagnostic?: ThinkingTimePickerDiagnostic }
+    | {
+        status: "model-kind-not-found";
+        diagnostic?: ThinkingTimePickerDiagnostic;
+      }
+  ) & { modelKind?: string | null };
 
 export class ThinkingTierUnavailableError extends BrowserAutomationError {
   readonly requestedLevel: string;
@@ -66,6 +82,28 @@ export class ThinkingTierUnavailableError extends BrowserAutomationError {
     this.optionLabel = optionLabel;
     this.notice = notice;
     this.confirmedTarget = confirmedTarget;
+  }
+}
+
+// EffortProbeAbort ends a run immediately after effort selection resolves.
+//
+// Fork-only. Verifying that a requested tier was really applied otherwise costs a
+// full submitted request, which is exactly what a capped account cannot spend.
+// ORACLE_GLEAN_EFFORT_PROBE=1 turns any run into a free attestation: the picker
+// is driven for real, the outcome and its diagnostic are logged, and nothing is
+// ever submitted. It exists because a claimed "switched to Pro" once submitted at
+// Extra High, and no evidence survived the success path to prove why.
+export class EffortProbeAbort extends Error {
+  readonly probedStatus: string;
+  readonly probedLabel: string | null;
+
+  constructor(status: string, label: string | null) {
+    super(
+      `Effort probe: selection reported ${status}${label ? ` (${label})` : ""}; aborting before submission.`,
+    );
+    this.name = "EffortProbeAbort";
+    this.probedStatus = status;
+    this.probedLabel = label;
   }
 }
 
@@ -114,16 +152,42 @@ export async function ensureThinkingTime(
   logger: BrowserLogger,
   desiredModel?: string | null,
 ): Promise<BrowserThinkingSelectionEvidence> {
-  const result = await evaluateThinkingTimeSelection(Runtime, level, desiredModel);
   const capitalizedLevel = level.charAt(0).toUpperCase() + level.slice(1);
   const targetModelKind = inferThinkingTargetModelKind(desiredModel);
-  const observedModelKind = result && "modelKind" in result ? result.modelKind : null;
   // Pro is expensive and rate-limited, so a Pro request must never degrade quietly
   // into a cheaper tier. Requesting it explicitly (level "pro") fails closed on its
   // own, independently of the legacy Pro-model + "extended" combination.
+  //
+  // An unattended caller pays for the tier it asked for, so ANY explicitly
+  // requested effort that cannot be applied is the same hazard: a run once
+  // requested Heavy, silently kept Extra High, and still reported success.
+  // ORACLE_GLEAN_STRICT_EFFORT makes every requested level fail closed.
+  const strictRequestedEffort = process.env.ORACLE_GLEAN_STRICT_EFFORT === "1";
+  const effortProbeOnly = process.env.ORACLE_GLEAN_EFFORT_PROBE === "1";
+  // Decided before the probe runs, because the page needs to know whether a
+  // contradicting composer pill should veto a row that claims to be checked. It
+  // therefore cannot depend on the model kind the probe itself observes.
+  const requirePillAttestation =
+    strictRequestedEffort || level === "pro" || (targetModelKind === "pro" && level === "extended");
+  const result = await evaluateThinkingTimeSelection(
+    Runtime,
+    level,
+    desiredModel,
+    requirePillAttestation,
+  );
+  const observedModelKind = result && "modelKind" in result ? result.modelKind : null;
   const strictProEffort =
-    level === "pro" ||
-    ((targetModelKind === "pro" || observedModelKind === "pro") && level === "extended");
+    requirePillAttestation || (observedModelKind === "pro" && level === "extended");
+
+  // A claimed success is the one outcome that used to leave no evidence, and it is
+  // the outcome that can silently cost a request at the wrong tier. Under strict
+  // effort the diagnostic is logged for successes too, so "switched to Pro" can be
+  // audited against what the picker actually contained.
+  const auditSuccess = (status: string, label: string | null) => {
+    if (!strictProEffort && !effortProbeOnly) return;
+    logPickerDiagnostic(result, logger);
+    if (effortProbeOnly) throw new EffortProbeAbort(status, label);
+  };
   const evidence = (
     status: BrowserThinkingSelectionStatus,
     resolvedLabel: string | null,
@@ -142,9 +206,11 @@ export async function ensureThinkingTime(
   switch (result?.status) {
     case "already-selected":
       logger(formatBrowserThinkingLog(`${result.label ?? capitalizedLevel} (already selected)`));
+      auditSuccess(result.status, result.label ?? capitalizedLevel);
       return evidence("already-selected", result.label ?? null);
     case "switched":
       logger(formatBrowserThinkingLog(result.label ?? capitalizedLevel));
+      auditSuccess(result.status, result.label ?? capitalizedLevel);
       return evidence("switched", result.label ?? null);
     case "option-disabled": {
       await logDomFailure(Runtime, logger, "thinking-option-disabled");
@@ -277,9 +343,10 @@ async function evaluateThinkingTimeSelection(
   Runtime: ChromeClient["Runtime"],
   level: ThinkingTimeLevel,
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): Promise<ThinkingTimeOutcome | undefined> {
   const outcome = await Runtime.evaluate({
-    expression: buildThinkingTimeExpression(level, desiredModel),
+    expression: buildThinkingTimeExpression(level, desiredModel, requirePillAttestation),
     awaitPromise: true,
     returnByValue: true,
   });
@@ -290,6 +357,7 @@ async function evaluateThinkingTimeSelection(
 function buildThinkingTimeExpression(
   level: ThinkingTimeLevel,
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): string {
   const menuContainerLiteral = JSON.stringify(MENU_CONTAINER_SELECTOR);
   const menuItemLiteral = JSON.stringify(MENU_ITEM_SELECTOR);
@@ -305,6 +373,7 @@ function buildThinkingTimeExpression(
   const targetIsAstraGpt6Literal = JSON.stringify(
     ["gpt-6", "latest"].includes((desiredModel ?? "").trim().toLowerCase()),
   );
+  const requirePillAttestationLiteral = JSON.stringify(requirePillAttestation);
 
   return `(async () => {
     ${buildClickDispatcher()}
@@ -316,6 +385,11 @@ function buildThinkingTimeExpression(
     const TARGET_MODEL_KIND = ${targetModelKindLiteral};
     const TARGET_IS_GPT56_MODEL = ${targetIsGpt56ModelLiteral};
     const TARGET_IS_ASTRA_GPT6 = ${targetIsAstraGpt6Literal};
+    // Strict callers refuse to submit at the wrong tier, so for them a row that
+    // claims to be checked is not enough when the composer pill still names another
+    // known tier. Permissive callers keep the older row-only rule, because a pill
+    // can also simply lag behind a real selection.
+    const REQUIRE_PILL_ATTESTATION = ${requirePillAttestationLiteral};
 
     // Multilingual matchers: English level token + observed localized variants.
     const LEVEL_TOKENS = {
@@ -546,6 +620,42 @@ function buildThinkingTimeExpression(
         items,
       };
     };
+    // The direct-slider layout fails closed on an announced range it does not
+    // recognise (see selectDirectEffortSlider). Without the range in the
+    // diagnostic, that refusal is indistinguishable from a missing control, so
+    // report the slider's own contract whenever a selection could not be proven.
+    const describeEffortSlider = () => {
+      try {
+        const view = document.querySelector('[data-model-selection-view="true"]');
+        const simple = view?.querySelector?.(
+          '[data-testid="composer-model-picker-slider-simple-view"]',
+        );
+        if (!simple) return { present: false };
+        const slider = simple.querySelector('[data-model-reasoning-effort-slider]');
+        const control = slider?.closest?.('[role="menuitem"]');
+        const thumb = slider?.querySelector?.('[role="slider"]');
+        return {
+          present: true,
+          dataActive: simple.getAttribute('data-active'),
+          simpleVisible: isVisible(simple),
+          sliderFound: Boolean(slider),
+          controlFound: Boolean(control),
+          controlVisible: control ? isVisible(control) : null,
+          thumbFound: Boolean(thumb),
+          valueMin: thumb?.getAttribute?.('aria-valuemin') ?? null,
+          valueMax: thumb?.getAttribute?.('aria-valuemax') ?? null,
+          valueNow: thumb?.getAttribute?.('aria-valuenow') ?? null,
+          valueText: redactDiagnosticText(thumb?.getAttribute?.('aria-valuetext'), 60),
+          describedTexts: (control ? describedIds(control) : [])
+            .slice(0, 8)
+            .map((id) =>
+              redactDiagnosticText(document.getElementById?.(id)?.textContent ?? null, 60),
+            ),
+        };
+      } catch (err) {
+        return { error: redactDiagnosticText(err && err.message ? err.message : err) };
+      }
+    };
     const collectPickerDiagnostic = () => {
       try {
         const trailings = findTrailingButtons();
@@ -570,6 +680,7 @@ function buildThinkingTimeExpression(
           modelSwitcher: switchers.slice(0, 12).map(describeNode),
           menuCount: menus.length,
           menus: menus.slice(0, 4).map(describeMenu),
+          effortSlider: describeEffortSlider(),
         };
       } catch (err) {
         return { error: redactDiagnosticText(err && err.message ? err.message : err) };
@@ -923,17 +1034,50 @@ function buildThinkingTimeExpression(
         await closeMenusAfterTooltip();
         return result;
       }
-      if (optionIsSelected(option)) {
+      // A row that claims to be checked is not proof on its own. The composer pill
+      // is what the submission actually uses, so when it names a DIFFERENT known
+      // tier the click did not take, whatever the row says. A live run reported
+      // "switched to Pro" against an Extra High pill and then submitted at Extra
+      // High, which is the exact failure strict effort exists to prevent. A pill
+      // that names a model rather than a tier is no evidence either way and is left
+      // alone, so a Pro Extended user is not moved down.
+      const attestationPillLabel = () => {
+        const button = freshComposerTrigger(trigger) || findModelButton();
+        return normalize(
+          (button?.getAttribute?.('aria-label') ?? '') + ' ' + (button?.textContent ?? ''),
+        );
+      };
+      const pillContradictsTarget = () => {
+        if (!REQUIRE_PILL_ATTESTATION) return false;
+        const label = attestationPillLabel();
+        if (!label || matchesLevel(label)) return false;
+        return matchesAnyEffortLevel(label);
+      };
+      // A claimed success must be falsifiable after the fact, so when the caller
+      // demanded attestation it carries the node that was believed selected and the
+      // pill that was believed to agree.
+      const success = (status, label) =>
+        REQUIRE_PILL_ATTESTATION
+          ? {
+              status,
+              label,
+              modelKind: triggerModelKind,
+              matched: describeNode(option),
+              pillLabel: attestationPillLabel(),
+              diagnostic: collectPickerDiagnostic(),
+            }
+          : { status, label };
+      if (optionIsSelected(option) && !pillContradictsTarget()) {
         closeOpenMenus();
-        return { status: 'already-selected', label };
+        return success('already-selected', label);
       }
 
       dispatchClickSequence(option);
       await sleep(STEP_WAIT_MS);
       const refreshed = findOption();
-      if (refreshed && optionIsSelected(refreshed)) {
+      if (refreshed && optionIsSelected(refreshed) && !pillContradictsTarget()) {
         closeOpenMenus();
-        return { status: 'switched', label: refreshed.textContent?.trim?.() || label };
+        return success('switched', refreshed.textContent?.trim?.() || label);
       }
       if (currentEffortPillMatchesTarget(trigger, triggerModelKind)) {
         closeOpenMenus();
@@ -948,9 +1092,9 @@ function buildThinkingTimeExpression(
       const deadline = performance.now() + 2000;
       while (performance.now() < deadline) {
         const selected = findOption();
-        if (selected && optionIsSelected(selected)) {
+        if (selected && optionIsSelected(selected) && !pillContradictsTarget()) {
           closeOpenMenus();
-          return { status: 'switched', label: selected.textContent?.trim?.() || label };
+          return success('switched', selected.textContent?.trim?.() || label);
         }
         if (currentEffortPillMatchesTarget(trigger, triggerModelKind)) {
           closeOpenMenus();
@@ -1104,9 +1248,17 @@ function buildThinkingTimeExpression(
       return null;
     };
 
+    // The slider's announced range decides which tiers exist on it. A later
+    // rollout moved Pro off the slider and into the Advanced view as a model
+    // radio, which drops the range from five positions to four. Keyed by
+    // aria-valuemax so an unrecognised range still fails closed rather than
+    // letting a numeric guess stand in for proof.
     // The direct-slider rollout removes the Effort submenu entirely. Its keyboard
     // owner announces the actual tier via aria-describedby; neither the pill nor
     // the slider's maximum position alone proves that Pro was selected.
+    // Set when a four-position slider declined a Pro request. If no other control
+    // offers Pro either, the tier is reported unavailable rather than missing.
+    let directSliderLacksPro = false;
     const selectDirectEffortSlider = async (menu) => {
       const simpleView = () => {
         const legacyView = menu.querySelector?.('[data-model-selection-view="true"]');
@@ -1184,6 +1336,11 @@ function buildThinkingTimeExpression(
       if (!current) return finish(failure('selection-unverified'));
       // Preserve the legacy Pro-model + extended contract on unified pickers.
       const target = TARGET_MODEL_KIND === 'pro' && TARGET_LEVEL === 'extended' ? 'pro' : TARGET_LEVEL;
+      // Let the model radio report Pro availability when the slider does not offer it.
+      if (target === 'pro' && current.maximum < 4) {
+        directSliderLacksPro = true;
+        return null;
+      }
       const targetIndex = current.levelOrder.indexOf(target);
       const targetLabel = target === 'extra-high'
         ? 'Extra High'
@@ -1386,7 +1543,7 @@ function buildThinkingTimeExpression(
               return advancedResult;
             }
           }
-          return selectAndVerify(
+          const rowResult = await selectAndVerify(
             composerEffortPill,
             () => {
               const currentMenu = findVisibleEffortMenu(composerEffortPill);
@@ -1394,6 +1551,14 @@ function buildThinkingTimeExpression(
             },
             composerModelKind,
           );
+          if (directSliderLacksPro && rowResult?.status === 'option-not-found') {
+            closeOpenMenus();
+            return failure('option-disabled', {
+              label: 'Pro',
+              notice: 'the available four-tier effort slider does not include Pro',
+            });
+          }
+          return rowResult;
         }
         await sleep(100);
       }
@@ -1592,8 +1757,9 @@ function buildThinkingTimeExpression(
 export function buildThinkingTimeExpressionForTest(
   level: ThinkingTimeLevel = "extended",
   desiredModel?: string | null,
+  requirePillAttestation = false,
 ): string {
-  return buildThinkingTimeExpression(level, desiredModel);
+  return buildThinkingTimeExpression(level, desiredModel, requirePillAttestation);
 }
 
 function inferThinkingTargetModelKind(

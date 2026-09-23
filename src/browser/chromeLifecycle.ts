@@ -5,6 +5,7 @@ import net from "node:net";
 import path from "node:path";
 import CDP from "chrome-remote-interface";
 import {
+  getChromePath,
   launch,
   Launcher,
   type LaunchedChrome,
@@ -28,6 +29,7 @@ export async function launchChrome(
   const { connectHost, debugBindAddress, usePatchedLauncher } = resolveWslChromeLaunchRoute();
   // Persistent stderr logs can contain an older browser's dynamically assigned port.
   const debugPort = (config.debugPort ?? parseDebugPortEnv()) || (await findEphemeralPort());
+  const resolvedExecutable = config.chromePath ?? getChromePath();
   const usingCopiedProfile = Boolean(config.copyProfileSource);
   const detachSharedChrome = shouldDetachSharedChrome(config);
   const nativeKeychainMarker = path.join(userDataDir, ".oracle-native-keychain-v1");
@@ -61,7 +63,7 @@ export async function launchChrome(
   const launcher = usePatchedLauncher
     ? await launchWithCustomHost({
         chromeFlags: launchOptions.chromeFlags,
-        chromePath: config.chromePath ?? undefined,
+        chromePath: resolvedExecutable,
         userDataDir,
         host: connectHost ?? "127.0.0.1",
         requestedPort: debugPort ?? undefined,
@@ -70,7 +72,7 @@ export async function launchChrome(
       })
     : await launchWithStableProcessLifecycle(
         {
-          chromePath: config.chromePath ?? undefined,
+          chromePath: resolvedExecutable,
           chromeFlags: launchOptions.chromeFlags,
           userDataDir,
           handleSIGINT: false,
@@ -92,8 +94,12 @@ export async function launchChrome(
   if (detachSharedChrome) {
     logger("[browser] Browser control: Windows Chrome lifecycle detached=true; windowsHide=true.");
   }
-  return Object.assign(launcher, { host: connectHost ?? "127.0.0.1" }) as LaunchedChrome & {
+  return Object.assign(launcher, {
+    host: connectHost ?? "127.0.0.1",
+    resolvedExecutable,
+  }) as LaunchedChrome & {
     host?: string;
+    resolvedExecutable?: string;
   };
 }
 
@@ -427,6 +433,20 @@ export function registerTerminationHooks(
      * on disk. Overrides the in-flight "leave running" behavior.
      */
     forceProfileCleanup?: boolean;
+    /**
+     * Always terminate Chrome on signal, even when the run is configured for reattach.
+     * Non-resumable runs use this to avoid leaving a browser orphaned.
+     */
+    terminateOnSignal?: boolean;
+    /**
+     * Use the run's single idempotent termination operation. When supplied, this
+     * operation owns both launcher and verified profile cleanup.
+     */
+    terminate?: () => Promise<void>;
+    /**
+     * Glean's result handler owns the signal exit and waits for this operation.
+     */
+    deferSignalExit?: boolean;
   },
 ): () => void {
   const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGQUIT"];
@@ -440,7 +460,9 @@ export function registerTerminationHooks(
     const inFlight = opts?.isInFlight?.() ?? false;
     const forceCleanup = opts?.forceProfileCleanup ?? false;
     const preserveSharedChrome = opts?.preserveSharedChromeOnSignal ?? false;
-    const leaveRunning = (keepBrowser || inFlight || preserveSharedChrome) && !forceCleanup;
+    const terminateOnSignal = opts?.terminateOnSignal ?? false;
+    const leaveRunning =
+      (keepBrowser || inFlight || preserveSharedChrome) && !forceCleanup && !terminateOnSignal;
     if (leaveRunning) {
       logger(
         `Received ${signal}; leaving Chrome running${inFlight ? " (assistant response pending)" : ""}`,
@@ -454,11 +476,12 @@ export function registerTerminationHooks(
     }
     void (async () => {
       if (leaveRunning) {
-        // Ensure reattach hints are written before we exit.
         await opts?.emitRuntimeHint?.().catch(() => undefined);
         if (inFlight) {
           logger('Session still in flight; reattach with "oracle session <slug>" to continue.');
         }
+      } else if (opts?.terminate) {
+        await opts.terminate().catch(() => undefined);
       } else {
         try {
           await chrome.kill();
@@ -466,22 +489,29 @@ export function registerTerminationHooks(
           // ignore kill failures
         }
         if (opts?.preserveUserDataDir) {
-          // Preserve the profile directory (manual login), but clear reattach hints so we don't
-          // try to reuse a dead DevTools port on the next run.
-          await cleanupStaleProfileState(userDataDir, logger, { lockRemovalMode: "never" }).catch(
-            () => undefined,
-          );
+          // Preserve the profile directory (manual login), but clear reattach hints and singleton
+          // locks once the recorded browser pid is confirmed dead.
+          await cleanupStaleProfileState(userDataDir, logger, {
+            lockRemovalMode: "if_oracle_pid_dead",
+          }).catch(() => undefined);
         } else {
           await rm(userDataDir, { recursive: true, force: true }).catch(() => undefined);
         }
       }
     })().finally(() => {
+      const isTestRun = process.env.VITEST === "1" || process.env.NODE_ENV === "test";
+      if (opts?.deferSignalExit && !isTestRun) {
+        // Glean's own teardown coordinator owns this run's classified exit
+        // code and its exit call; setting a generic 1/130 here could win a
+        // race against the coordinator still finishing its own bounded
+        // cleanup and overwrite the code it is about to report.
+        return;
+      }
       const exitCode = signal === "SIGINT" ? 130 : 1;
       // Vitest treats any `process.exit()` call as an unhandled failure, even if mocked.
       // Keep production behavior (hard-exit on signals) while letting tests observe state changes.
       process.exitCode = exitCode;
-      const isTestRun = process.env.VITEST === "1" || process.env.NODE_ENV === "test";
-      if (!isTestRun) {
+      if (!opts?.deferSignalExit && !isTestRun) {
         process.exit(exitCode);
       }
     });

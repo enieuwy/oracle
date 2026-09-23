@@ -612,6 +612,43 @@ describe("ChatGPT UI warning detection", () => {
     expect(__test__.classifyChatGptUiWarningText("Try again later.")).toBe("temporary_unavailable");
   });
 
+  // Regression: this notice matched neither the in-page scrape pattern nor the node-side
+  // classifier, so an interrupted Pro stream was invisible and burned the full timeout.
+  const INTERRUPTED_NOTICE = "Connection interrupted. Waiting for the complete answer";
+
+  test("classifies the interrupted-stream notice as its own category", () => {
+    expect(__test__.classifyChatGptUiWarningText(INTERRUPTED_NOTICE)).toBe("stream_interrupted");
+  });
+
+  test("keeps the interrupted-stream notice distinct from unavailability and rate limits", () => {
+    const type = __test__.classifyChatGptUiWarningText(INTERRUPTED_NOTICE);
+    expect(type).not.toBe("temporary_unavailable");
+    expect(type).not.toBe("rate_limit");
+    expect(type).not.toBe("auth_or_challenge");
+  });
+
+  test("the in-page scrape pattern matches the interrupted-stream notice", async () => {
+    const Runtime = { evaluate: vi.fn().mockResolvedValue({ result: { value: [] } }) };
+    await __test__.collectChatGptUiWarnings(Runtime as never);
+    const expression = String(Runtime.evaluate.mock.calls[0]?.[0]?.expression ?? "");
+    const literal = expression.match(/const warningPattern = \/(.+)\/i;/)?.[1];
+    expect(literal).toBeTruthy();
+    expect(new RegExp(literal as string, "i").test(INTERRUPTED_NOTICE)).toBe(true);
+  });
+
+  test("surfaces a scraped interrupted-stream notice as a classified warning", async () => {
+    const Runtime = {
+      evaluate: vi.fn().mockResolvedValue({
+        result: {
+          value: [{ text: INTERRUPTED_NOTICE, source: "selector", role: "status" }],
+        },
+      }),
+    };
+    await expect(__test__.collectChatGptUiWarnings(Runtime as never)).resolves.toMatchObject([
+      { type: "stream_interrupted", message: INTERRUPTED_NOTICE },
+    ]);
+  });
+
   test("collects visible warning candidates from the browser DOM", async () => {
     const Runtime = {
       evaluate: vi.fn().mockResolvedValue({
@@ -1120,7 +1157,10 @@ describe("runSubmissionWithRecoveryForTest", () => {
     });
 
     expect(submit).toHaveBeenCalledTimes(1);
-    expect(submit).toHaveBeenCalledWith("inline prompt", []);
+    // The third argument is this fork's submission-attempt latch: it must reach
+    // every submit call so a send that lands and then crashes is never reported
+    // as unsent.
+    expect(submit).toHaveBeenCalledWith("inline prompt", [], expect.any(Function));
     expect(prepareFallbackSubmission).not.toHaveBeenCalled();
   });
 
@@ -1162,11 +1202,14 @@ describe("runSubmissionWithRecoveryForTest", () => {
     expect(logger).toHaveBeenCalledWith(
       "[browser] Inline prompt too large; retrying with file uploads.",
     );
-    expect(submit).toHaveBeenNthCalledWith(1, "inline prompt", []);
-    expect(submit).toHaveBeenNthCalledWith(2, "inline prompt", []);
-    expect(submit).toHaveBeenNthCalledWith(3, "fallback prompt", [
-      expect.objectContaining({ displayPath: "fallback.txt" }),
-    ]);
+    expect(submit).toHaveBeenNthCalledWith(1, "inline prompt", [], expect.any(Function));
+    expect(submit).toHaveBeenNthCalledWith(2, "inline prompt", [], expect.any(Function));
+    expect(submit).toHaveBeenNthCalledWith(
+      3,
+      "fallback prompt",
+      [expect.objectContaining({ displayPath: "fallback.txt" })],
+      expect.any(Function),
+    );
   });
 
   test("materializes fallback attachments before retrying a prompt-too-large submit", async () => {
@@ -1205,9 +1248,12 @@ describe("runSubmissionWithRecoveryForTest", () => {
     });
 
     expect(fallbackSubmission.prepare).toHaveBeenCalledTimes(1);
-    expect(submit).toHaveBeenNthCalledWith(2, "bundled fallback", [
-      expect.objectContaining({ displayPath: "attachments-bundle.zip" }),
-    ]);
+    expect(submit).toHaveBeenNthCalledWith(
+      2,
+      "bundled fallback",
+      [expect.objectContaining({ displayPath: "attachments-bundle.zip" })],
+      expect.any(Function),
+    );
   });
 
   test("throws when prompt-too-large happens again after fallback", async () => {
@@ -1234,6 +1280,99 @@ describe("runSubmissionWithRecoveryForTest", () => {
         logger: vi.fn<(message: string) => void>(),
       }),
     ).rejects.toThrow(/prompt too large again/i);
+  });
+
+  test("resets recovery state for a follow-up attempt", async () => {
+    const logger = vi.fn<(message: string) => void>();
+    const submitInitial = vi.fn(
+      async (_prompt: string, _attachments: unknown[], onDispatch: () => Promise<void>) => {
+        await onDispatch();
+        return { baselineTurns: 1, baselineAssistantText: "first answer" };
+      },
+    );
+
+    await expect(
+      runSubmissionWithRecoveryForTest({
+        prompt: "first prompt",
+        attachments: [],
+        submit: submitInitial,
+        onSubmissionAttempted: vi.fn().mockResolvedValue(undefined),
+        reloadPromptComposer: vi.fn().mockResolvedValue(undefined),
+        prepareFallbackSubmission: vi.fn().mockResolvedValue(undefined),
+        logger,
+      }),
+    ).resolves.toEqual({ baselineTurns: 1, baselineAssistantText: "first answer" });
+
+    const reloadPromptComposer = vi.fn().mockResolvedValue(undefined);
+    const submitFollowUp = vi
+      .fn()
+      .mockRejectedValueOnce(new BrowserAutomationError("dead composer", { code: "dead-composer" }))
+      .mockResolvedValueOnce({ baselineTurns: 2, baselineAssistantText: "follow-up answer" });
+
+    await expect(
+      runSubmissionWithRecoveryForTest({
+        prompt: "follow-up prompt",
+        attachments: [],
+        submit: submitFollowUp,
+        reloadPromptComposer,
+        prepareFallbackSubmission: vi.fn().mockResolvedValue(undefined),
+        logger,
+      }),
+    ).resolves.toEqual({ baselineTurns: 2, baselineAssistantText: "follow-up answer" });
+    expect(reloadPromptComposer).toHaveBeenCalledTimes(1);
+  });
+
+  test("suppresses recovery after an uncertain observation", async () => {
+    const error = new BrowserAutomationError("commit observation failed", {
+      code: "prompt-commit-timeout",
+    });
+    const submit = vi.fn(
+      async (_prompt: string, _attachments: unknown[], onDispatch: () => Promise<void>) => {
+        await onDispatch();
+        throw error;
+      },
+    );
+
+    await expect(
+      runSubmissionWithRecoveryForTest({
+        prompt: "prompt",
+        attachments: [],
+        fallbackSubmission: { prompt: "fallback", attachments: [] },
+        submit,
+        reloadPromptComposer: vi.fn().mockResolvedValue(undefined),
+        prepareFallbackSubmission: vi.fn().mockResolvedValue(undefined),
+        logger: vi.fn<(message: string) => void>(),
+      }),
+    ).rejects.toBe(error);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("submission recovery after commit", () => {
+  test.each([
+    new BrowserAutomationError("dead composer after click", { code: "dead-composer" }),
+    new BrowserAutomationError("prompt too large after click", { code: "prompt-too-large" }),
+  ])("never retries recovery after submission: %s", async (error) => {
+    const submit = vi.fn(
+      async (_prompt: string, _attachments: unknown[], onDispatch: () => Promise<void>) => {
+        await onDispatch();
+        throw error;
+      },
+    );
+
+    await expect(
+      runSubmissionWithRecoveryForTest({
+        prompt: "inline prompt",
+        attachments: [],
+        fallbackSubmission: { prompt: "fallback prompt", attachments: [] },
+        submit,
+        reloadPromptComposer: vi.fn().mockResolvedValue(undefined),
+        prepareFallbackSubmission: vi.fn().mockResolvedValue(undefined),
+        logger: vi.fn<(message: string) => void>(),
+      }),
+    ).rejects.toBe(error);
+
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 });
 

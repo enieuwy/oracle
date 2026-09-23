@@ -201,6 +201,7 @@
 ### Fixed
 
 - Browser: detect a disabled ChatGPT effort tier (e.g. an exhausted Pro allotment) before clicking it, and report the account's own reset notice instead of a misleading "selection unverified" failure. Thanks @enieuwy!
+- Glean: when a prompt-commit timeout sees no sign of a commit, say so in the failure. The post-deadline probe already knew that no turn had been created and that the composer still held the prompt, and it discarded all of it behind "send may have failed", which tells a reader nothing. That sentence now reaches the result envelope's `detail`, and a `noCommitObserved` flag plus the probe summary ride in the structured details of the commit-timeout failure. Only the post-deadline read can report it: a probe from earlier in the poll loop cannot speak about what happened after it was taken, and a lost final read is not neutral, because the read throws when the execution context goes away and creating a turn is one of the things that does that. This is an OBSERVATION and deliberately not a submission verdict — the submission latch still stands, so a consumer that fences possibly-spent requests still fences this one. Thanks @enieuwy!
 
 ## 0.17.3 — 2026-08-13
 

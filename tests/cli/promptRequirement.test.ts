@@ -26,4 +26,12 @@ describe("shouldRequirePrompt", () => {
     const requires = shouldRequirePrompt(["--session", "abc123"], { session: "abc123" });
     expect(requires).toBe(false);
   });
+  test("allows glean session probe without prompt", () => {
+    const requires = shouldRequirePrompt(["--glean-session"], { gleanSession: true });
+    expect(requires).toBe(false);
+  });
+  test("allows glean login without prompt", () => {
+    const requires = shouldRequirePrompt(["--glean-login"], { gleanLogin: true });
+    expect(requires).toBe(false);
+  });
 });

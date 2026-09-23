@@ -87,6 +87,7 @@ export interface BrowserFlagOptions {
   browserCookieNames?: string;
   browserInlineCookies?: string;
   browserHeadless?: boolean;
+  browserNonInteractive?: boolean;
   browserHideWindow?: boolean;
   browserNoFocus?: boolean;
   browserKeepBrowser?: boolean;
@@ -346,6 +347,7 @@ export async function buildBrowserConfig(
     inlineCookies: inline?.cookies,
     inlineCookiesSource: inline?.source ?? null,
     headless: options.browserHeadless === true ? true : undefined,
+    nonInteractive: options.browserNonInteractive ? true : undefined,
     keepBrowser: options.browserKeepBrowser ? true : undefined,
     manualLogin: options.browserManualLogin === undefined ? undefined : options.browserManualLogin,
     manualLoginProfileDir: options.browserManualLoginProfileDir ?? undefined,

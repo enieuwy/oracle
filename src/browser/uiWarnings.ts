@@ -1,7 +1,11 @@
 import { BrowserAutomationError } from "../oracle/errors.js";
 import type { BrowserLogger, ChromeClient } from "./types.js";
 
-type ChatGptUiWarningType = "rate_limit" | "temporary_unavailable" | "auth_or_challenge";
+type ChatGptUiWarningType =
+  | "rate_limit"
+  | "temporary_unavailable"
+  | "auth_or_challenge"
+  | "stream_interrupted";
 
 type ChatGptUiWarning = {
   type: ChatGptUiWarningType;
@@ -29,6 +33,16 @@ export function classifyChatGptUiWarningText(text: string): ChatGptUiWarningType
     /\bslow down\b/.test(normalized)
   ) {
     return "rate_limit";
+  }
+  // ChatGPT renders "Connection interrupted. Waiting for the complete answer" while the
+  // stream is broken but the turn is still expected to land. It is neither a rate limit
+  // nor an outage nor an auth challenge, so it gets its own category: classification only,
+  // callers keep their existing timeout and retry policy.
+  if (
+    /\bconnection interrupted\b/.test(normalized) ||
+    /\bwaiting for the complete answer\b/.test(normalized)
+  ) {
+    return "stream_interrupted";
   }
   if (
     /\btemporarily unavailable\b/.test(normalized) ||
@@ -92,7 +106,7 @@ export async function collectChatGptUiWarnings(
       awaitPromise: true,
       returnByValue: true,
       expression: `(() => {
-        const warningPattern = /too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit|rate limited|slow down|try again later|temporarily unavailable|something went wrong|failed to generate|verify you are human|unusual activity|cloudflare|challenge|login required|sign in/i;
+        const warningPattern = /too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit|rate limited|slow down|try again later|temporarily unavailable|something went wrong|failed to generate|verify you are human|unusual activity|cloudflare|challenge|login required|sign in|connection interrupted|waiting for the complete answer/i;
         const selectors = [
           '[role="alert"]',
           '[role="status"]',
@@ -196,6 +210,8 @@ function formatChatGptUiWarningType(type: ChatGptUiWarningType): string {
       return "temporary-unavailable";
     case "auth_or_challenge":
       return "authentication/challenge";
+    case "stream_interrupted":
+      return "interrupted-stream";
   }
 }
 

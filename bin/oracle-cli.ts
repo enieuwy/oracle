@@ -4,6 +4,15 @@ import "dotenv/config";
 import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
 import type { OptionValues } from "commander";
+// rumen rename (glean -> rumen, rumen ADR-0044): the harness now spells the
+// private protocol flags --rumen-*; normalize them to the historical --glean-*
+// spellings before any argv consumer runs (Commander and the raw argv scans in
+// privateGleanCommand both read process.argv). `--rumen-x value` passes the
+// value as its own argument and `--rumen-x=value` keeps its suffix, so a prefix
+// rewrite covers both forms.
+process.argv = process.argv.map((arg) =>
+  arg.startsWith("--rumen-") ? "--glean-" + arg.slice("--rumen-".length) : arg,
+);
 import { resolveEngine, type EngineMode, defaultWaitPreference } from "../src/cli/engine.js";
 import { shouldRequirePrompt } from "../src/cli/promptRequirement.js";
 import { resolveDashPrompt } from "../src/cli/stdin.js";
@@ -94,7 +103,24 @@ import {
 import { resolveBrowserFollowupReference } from "../src/cli/followup.js";
 import { BrowserRunCancelledError } from "../src/oracle/errors.js";
 
-interface CliOptions extends OptionValues {
+import type { PrivateGleanOptions, PrivateGleanSessionOptions } from "./privateGleanCommand.js";
+import {
+  registerPrivateGleanOptions,
+  addPrivateGleanSessionOptions,
+  resolvePrivateGleanSessionBrowserOverrides,
+  initializePrivateGleanCommand,
+  preparePrivateGlean,
+  applyPrivateGleanBrowserOverrides,
+  runPrivateGleanSession,
+  finalizePrivateGleanSession,
+  failPrivateGlean,
+  handlePrivateGleanSigint,
+  finalizePrivateGleanCommand,
+  privateGleanExitCode,
+  privateGleanCapabilitiesRequested,
+} from "./privateGleanCommand.js";
+
+interface CliOptions extends OptionValues, PrivateGleanOptions {
   prompt?: string;
   message?: string;
   file?: string[];
@@ -151,7 +177,6 @@ interface CliOptions extends OptionValues {
   browserNoCookieSync?: boolean;
   browserInlineCookiesFile?: string;
   browserCookieNames?: string;
-  browserInlineCookies?: string;
   browserHeadless?: boolean;
   browserHideWindow?: boolean;
   browserNoFocus?: boolean;
@@ -347,6 +372,7 @@ const docsCheckRequested = docsArgIndex >= 0 && routingCliArgs[docsArgIndex + 1]
 const suppressIntro =
   doctorJsonRequested ||
   docsCheckRequested ||
+  privateGleanCapabilitiesRequested(routingCliArgs) ||
   (routingCliArgs[0] === "bridge" &&
     (routingCliArgs[1] === "codex-config" || routingCliArgs[1] === "claude-config"));
 
@@ -396,7 +422,9 @@ program
   .description(
     "One-shot GPT-5.5 Pro / GPT-5.5 / GPT-5.1 Codex tool for hard questions that benefit from large file context and server-side search.",
   )
-  .version(VERSION)
+  .version(VERSION);
+registerPrivateGleanOptions(program);
+program
   .argument("[prompt]", "Prompt text (shorthand for --prompt).")
   .option("-p, --prompt <text>", "User prompt to send to the model.")
   .addOption(new Option("--message <text>", "Alias for --prompt.").hideHelp())
@@ -652,7 +680,8 @@ program
       "--browser-chrome-path <path>",
       "Explicit Chrome or Chromium executable path.",
     ).hideHelp(),
-  )
+  );
+program
   .addOption(
     new Option(
       "--browser-cookie-path <path>",
@@ -809,7 +838,8 @@ program
       'Copy a signed-in Chrome user-data dir to a throwaway profile and run browser mode against it (login-free; auto-cleanup). e.g. "$HOME/Library/Application Support/Google/Chrome".',
     ),
   )
-  .addOption(new Option("--browser-headless", "Launch Chrome in headless mode.").hideHelp())
+  .addOption(new Option("--browser-headless", "Launch Chrome in headless mode.").hideHelp());
+program
   .addOption(
     new Option(
       "--browser-hide-window",
@@ -1061,7 +1091,7 @@ const projectSourcesCommand = program
   .description("Manage ChatGPT Project Sources as explicit shared project context.");
 
 function addProjectSourcesCommonOptions(command: Command): Command {
-  return command
+  command
     .option(
       "--chatgpt-url <url>",
       "ChatGPT project URL ending in /project (or browser.chatgptUrl config).",
@@ -1079,7 +1109,8 @@ function addProjectSourcesCommonOptions(command: Command): Command {
     .option("--browser-max-concurrent-tabs <n>", "Concurrent tabs allowed for the shared profile.")
     .option("--browser-cookie-wait <duration>", "Wait before retrying cookie sync.")
     .option("--browser-chrome-profile <profile>", "Chrome profile name for cookie sync.")
-    .option("--browser-chrome-path <path>", "Chrome/Chromium executable path.")
+    .option("--browser-chrome-path <path>", "Chrome/Chromium executable path.");
+  return command
     .option("--browser-cookie-path <path>", "Explicit Chrome cookie DB path.")
     .option("--browser-inline-cookies <json>", "Inline ChatGPT cookies JSON.")
     .option("--browser-inline-cookies-file <path>", "File containing ChatGPT cookies JSON.")
@@ -1262,7 +1293,7 @@ docsCommand
     process.exitCode = result.issues.length > 0 ? 1 : 0;
   });
 
-program
+const sessionCommand = program
   .command("session [id]")
   .description("Attach to a stored session or list recent sessions when no ID is provided.")
   .option(
@@ -1306,11 +1337,14 @@ program
     "--no-recover",
     "Do not relaunch Chrome to reopen the saved conversation URL when --harvest/--live finds no live tab.",
   )
-  .addOption(new Option("--clean", "Deprecated alias for --clear.").default(false).hideHelp())
-  .action(async (sessionId, _options: StatusOptions, cmd: Command) => {
-    const { handleSessionCommand } = await import("../src/cli/sessionCommand.js");
-    await handleSessionCommand(sessionId, cmd);
-  });
+  .addOption(new Option("--clean", "Deprecated alias for --clear.").default(false).hideHelp());
+addPrivateGleanSessionOptions(sessionCommand);
+sessionCommand.action(async (sessionId, _options: StatusOptions, cmd: Command) => {
+  const { handleSessionCommand } = await import("../src/cli/sessionCommand.js");
+  const sessionOptions = cmd.opts<StatusOptions & PrivateGleanSessionOptions>();
+  const browserOverrides = await resolvePrivateGleanSessionBrowserOverrides(sessionOptions);
+  await handleSessionCommand(sessionId, cmd, undefined, browserOverrides);
+});
 
 program
   .command("status [id]")
@@ -1814,6 +1848,10 @@ function getBrowserConfigFromMetadata(metadata: SessionMetadata): BrowserSession
 
 async function runRootCommand(options: CliOptions): Promise<void> {
   perfTrace.mark("root-command-start");
+  const privateGlean = await preparePrivateGlean(options, VERSION);
+  if (privateGlean.earlyReturn) {
+    return;
+  }
   if (process.env.ORACLE_FORCE_TUI === "1") {
     const { launchTui } = await import("../src/cli/tui/index.js");
     await sessionStore.ensureStorage();
@@ -2212,6 +2250,7 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     program.getOptionValueSource?.(key as string) ?? undefined;
   const { applyBrowserDefaultsFromConfig } = await import("../src/cli/browserDefaults.js");
   applyBrowserDefaultsFromConfig(options, userConfig, getSource);
+  applyPrivateGleanBrowserOverrides(options, privateGlean);
   const attachmentTimeoutEnv = process.env.ORACLE_BROWSER_ATTACHMENT_TIMEOUT?.trim();
   if (
     attachmentTimeoutEnv &&
@@ -2287,6 +2326,9 @@ async function runRootCommand(options: CliOptions): Promise<void> {
       ? { ...config, resumeConversationUrl: resolvedOptions.browserResumeConversationUrl }
       : config;
   })();
+  if (await runPrivateGleanSession(privateGlean, browserConfig)) {
+    return;
+  }
 
   if (previewMode) {
     if (!options.prompt) {
@@ -2356,7 +2398,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   const duplicateBlocked = await shouldBlockDuplicatePrompt({
     prompt: resolvedOptions.prompt,
     browserFollowUps: resolvedOptions.browserFollowUp,
-    force: options.force,
+    // glean noninteractive runs are non-resumable and hold an exclusive lock on
+    // the profile, so a "running" session carrying the same prompt can only be
+    // a stale record from a killed or timed-out run. Blocking on it refuses the
+    // operator's most likely next action: retrying the review that just timed
+    // out. There is nothing to reattach to, so the guard does not apply.
+    force: options.force || privateGlean.noninteractive || privateGlean.session,
     sessionStore,
     log: console.log,
   });
@@ -2470,10 +2517,12 @@ async function runRootCommand(options: CliOptions): Promise<void> {
     process.cwd(),
     notifications,
   );
+  const gleanAnswerPath = privateGlean.answerPath;
   const liveRunOptions: RunOracleOptions = {
     ...baseRunOptions,
     sessionId: sessionMeta.id,
     effectiveModelId: resolvedOptions.effectiveModelId ?? effectiveModelId,
+    ...(gleanAnswerPath ? { writeOutputPath: gleanAnswerPath } : {}),
   };
   const disableDetachEnv = process.env.ORACLE_NO_DETACH === "1";
   const detachAllowed =
@@ -2535,17 +2584,23 @@ async function runRootCommand(options: CliOptions): Promise<void> {
   }
 
   if (detached === false) {
-    await runInteractiveSession(
-      sessionWithLifecycle,
-      liveRunOptions,
-      sessionMode,
-      browserConfig,
-      false,
-      notifications,
-      userConfig,
-      true,
-      browserDeps,
-    );
+    try {
+      await runInteractiveSession(
+        sessionWithLifecycle,
+        liveRunOptions,
+        sessionMode,
+        browserConfig,
+        false,
+        notifications,
+        userConfig,
+        true,
+        browserDeps,
+      );
+      await finalizePrivateGleanSession(sessionMeta.id);
+    } catch (error) {
+      await finalizePrivateGleanSession(sessionMeta.id, error);
+      throw error;
+    }
     return;
   }
   if (detached) {
@@ -3122,10 +3177,13 @@ async function main(): Promise<void> {
     await startMcpServer();
     return;
   }
+  initializePrivateGleanCommand(userCliArgs);
   if (perfTraceArgs.error) {
     console.error(`error: ${perfTraceArgs.error}`);
     console.error("(use --help for usage)");
     process.exitCode = 1;
+    failPrivateGlean(new Error(perfTraceArgs.error));
+    await finalizePrivateGleanCommand();
     return;
   }
   const handleSigint = (): void => {
@@ -3133,6 +3191,7 @@ async function main(): Promise<void> {
     process.exitCode = 130;
     // Browser/serve modes install their own SIGINT cleanup after this top-level handler.
     if (shouldExitAfterTopLevelSigint(process.listenerCount("SIGINT"))) {
+      handlePrivateGleanSigint();
       process.exit(130);
     }
   };
@@ -3142,12 +3201,16 @@ async function main(): Promise<void> {
       ...normalizedArgv.slice(0, 2),
       ...scopeSessionPathOption(program, normalizedArgv.slice(2)),
     ]);
+  } catch (error) {
+    failPrivateGlean(error);
+    throw error;
   } finally {
     process.off("SIGINT", handleSigint);
+    await finalizePrivateGleanCommand();
   }
 }
 
 void main().catch((error: unknown) => {
   if (!isErrorLogged(error)) console.error(chalk.red("✖"), formatCliError(error));
-  process.exitCode = 1;
+  process.exitCode = privateGleanExitCode(1);
 });

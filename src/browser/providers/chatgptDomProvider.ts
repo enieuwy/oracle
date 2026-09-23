@@ -19,6 +19,7 @@ interface ChatgptDomProviderState {
   committedTurns?: number | null;
   onPromptSubmitted?: () => Promise<void> | void;
   webSearch?: boolean;
+  onSubmissionAttempted?: () => Promise<void> | void;
 }
 
 function requireState(ctx: ProviderDomFlowContext): ChatgptDomProviderState {
@@ -53,6 +54,7 @@ async function submitPromptViaAdapter(ctx: ProviderDomFlowContext): Promise<void
       attachmentTimeoutMs: state.attachmentTimeoutMs ?? undefined,
       onPromptSubmitted: state.onPromptSubmitted,
       webSearch: state.webSearch,
+      onSubmissionAttempted: state.onSubmissionAttempted,
     },
     ctx.prompt,
     state.logger,
