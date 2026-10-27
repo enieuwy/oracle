@@ -2,6 +2,7 @@ import type { ChromeClient, BrowserLogger, BrowserModelStrategy } from "../types
 import type { BrowserModelSelectionEvidence } from "../../sessionStore.js";
 import {
   COMPOSER_MODEL_SIGNAL_SELECTOR,
+  INPUT_SELECTORS,
   MENU_CONTAINER_SELECTOR,
   MENU_ITEM_SELECTOR,
   MODEL_BUTTON_SELECTOR,
@@ -21,7 +22,7 @@ type ModelSelectionResult =
       status: "option-not-found";
       hint?: { temporaryChat?: boolean; availableOptions?: string[] };
     }
-  | { status: "button-missing" }
+  | { status: "button-missing"; diagnostic?: string }
   | undefined;
 
 // The model/effort picker is a composer pill that React mounts a beat after the page
@@ -54,6 +55,9 @@ export async function ensureModelSelection(
         awaitPromise: true,
         returnByValue: true,
       }).catch(() => null);
+      if (observed?.exceptionDetails) {
+        throwModelSelectionEvaluationError(observed.exceptionDetails);
+      }
       const label = (observed?.result?.value as { label?: unknown } | undefined)?.label;
       if ((typeof label !== "string" || !label.trim()) && Date.now() < probeDeadline) {
         await delay(buttonPollMs);
@@ -71,6 +75,9 @@ export async function ensureModelSelection(
       awaitPromise: true,
       returnByValue: true,
     });
+    if (outcome.exceptionDetails) {
+      throwModelSelectionEvaluationError(outcome.exceptionDetails);
+    }
     result = outcome.result?.value as ModelSelectionResult;
     if (result?.status !== "button-missing" || Date.now() >= deadline) {
       break;
@@ -125,11 +132,23 @@ export async function ensureModelSelection(
     default: {
       await logDomFailure(Runtime, logger, "model-switcher-button");
       await throwIfThrottled(Runtime, { stage: "model-selection" }, logger);
+      const diagnostic =
+        result?.status === "button-missing" ? result.diagnostic?.slice(0, 1100) : undefined;
       throw new Error(
-        "Unable to locate the ChatGPT model selector button. If the desired model is already selected in the browser, retry with --browser-model-strategy current; otherwise retry with --browser-model-strategy ignore to skip model selection.",
+        "Unable to locate the ChatGPT model selector button. If the desired model is already selected in the browser, retry with --browser-model-strategy current; otherwise retry with --browser-model-strategy ignore to skip model selection." +
+          ` Composer buttons: ${diagnostic || "diagnostic unavailable"}`,
       );
     }
   }
+}
+
+function throwModelSelectionEvaluationError(details: {
+  text: string;
+  exception?: { description?: string; value?: unknown };
+}): never {
+  const exception = details.exception;
+  const message = exception?.description || String(exception?.value ?? details.text);
+  throw new Error(`ChatGPT model selection evaluation failed: ${message}`);
 }
 
 function isNewerModelLabel(current: string, target: string): boolean {
@@ -735,7 +754,35 @@ function buildModelSelectionExpression(
 
     const button = findModelButton();
     if (!button) {
-      return { status: 'button-missing' };
+      // Inspect attributes only, never the prompt or conversation text. Keep the
+      // search local to the composer and bound both entries and serialized output.
+      const input = document.querySelector(${JSON.stringify(INPUT_SELECTORS.join(", "))});
+      let scope = input?.closest?.('form');
+      if (!scope) {
+        scope = input?.parentElement;
+        for (let depth = 0; depth < 2 && scope?.parentElement; depth += 1) {
+          if (scope.parentElement === document.body) break;
+          scope = scope.parentElement;
+        }
+      }
+      const entries = [];
+      if (scope && scope !== document.body) {
+        for (const node of scope.querySelectorAll('button, [role="button"]')) {
+          const attribute = (name, limit) =>
+            (node.getAttribute(name) ?? '').replace(/\\s+/g, ' ').trim().slice(0, limit);
+          entries.push(
+            'aria-label=' + JSON.stringify(attribute('aria-label', 32)) +
+            ' aria-haspopup=' + JSON.stringify(attribute('aria-haspopup', 12)) +
+            ' data-testid=' + JSON.stringify(attribute('data-testid', 32)) +
+            ' class=' + JSON.stringify(attribute('class', 48))
+          );
+          if (entries.length === 12) break;
+        }
+      }
+      const diagnostic = scope
+        ? (entries.join('; ') || 'none near composer').slice(0, 1100)
+        : 'composer not found';
+      return { status: 'button-missing', diagnostic };
     }
     const buttonMatchesTarget = () => {
       if (configuredSelectionMatchesTarget()) return true;

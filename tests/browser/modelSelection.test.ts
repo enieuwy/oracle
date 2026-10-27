@@ -6,6 +6,7 @@ import {
   buildModelSelectionExpressionForTest,
   ensureModelSelection,
 } from "../../src/browser/actions/modelSelection.js";
+import { classifyGleanFailure } from "../../src/glean/result.js";
 
 const expectContains = (arr: string[], value: string) => {
   expect(arr).toContain(value);
@@ -1231,13 +1232,25 @@ const evaluateNoModelButtonExpression = (
   targetModel: string,
   strategy: "select" | "current" = "select",
   composerLabel = "",
+  buttons?: Array<Record<string, string>>,
 ): unknown => {
   const expression = buildModelSelectionExpressionForTest(targetModel, strategy);
   const documentStub = {
-    querySelector: (selector: string) =>
-      selector.includes("composer-footer-actions") && composerLabel
+    querySelector: (selector: string) => {
+      if (selector.includes("prompt-textarea") && buttons) {
+        return {
+          closest: () => ({
+            querySelectorAll: () =>
+              buttons.map((attributes) => ({
+                getAttribute: (name: string) => attributes[name] ?? null,
+              })),
+          }),
+        };
+      }
+      return selector.includes("composer-footer-actions") && composerLabel
         ? { textContent: composerLabel }
-        : null,
+        : null;
+    },
     querySelectorAll: () => [],
     title: "",
     body: { innerText: "Ready when you are." },
@@ -1714,7 +1727,7 @@ describe("browser model selection matchers", () => {
 
   it("keeps strict selection failed when ChatGPT hides the model picker", () => {
     const result = evaluateNoModelButtonExpression("Pro", "select");
-    expect(result).toEqual({ status: "button-missing" });
+    expect(result).toEqual({ status: "button-missing", diagnostic: "composer not found" });
   });
 
   it("does not treat per-row thinking effort controls as model options", () => {
@@ -2163,5 +2176,85 @@ describe("ensureModelSelection composer-pill wait", () => {
         buttonPollMs: 1,
       }),
     ).rejects.toThrow(/Unable to locate the ChatGPT model selector button/);
+  });
+});
+
+describe("model selection failure diagnostics", () => {
+  it.each([
+    { text: "Uncaught", exception: { description: "TypeError: selector is not a function" } },
+    { text: "Uncaught", exception: { value: "selector script failed" } },
+    { text: "Execution context was destroyed." },
+  ])("surfaces CDP exceptions and preserves their classification: %j", async (exceptionDetails) => {
+    const evaluate = vi.fn().mockResolvedValue({ result: {}, exceptionDetails });
+    const runtime = { evaluate } as unknown as Parameters<typeof ensureModelSelection>[0];
+    const error = await ensureModelSelection(runtime, "Pro", vi.fn(), "select", {
+      buttonWaitMs: 0,
+    }).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("model selection evaluation failed");
+    expect(message).toContain(
+      exceptionDetails.exception?.description ??
+        exceptionDetails.exception?.value ??
+        exceptionDetails.text,
+    );
+    expect(message).not.toContain("Unable to locate");
+    expect(classifyGleanFailure(error)).toBe("model_selection_failed");
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces exceptions from the implicit-default observation", async () => {
+    const evaluate = vi.fn().mockResolvedValue({
+      result: {},
+      exceptionDetails: { text: "Uncaught", exception: { description: "ReferenceError: missing" } },
+    });
+    const runtime = { evaluate } as unknown as Parameters<typeof ensureModelSelection>[0];
+    await expect(
+      ensureModelSelection(runtime, "Pro", vi.fn(), "select", { implicitDefault: true }),
+    ).rejects.toThrow("model selection evaluation failed: ReferenceError: missing");
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports at most twelve composer buttons and keeps the picker failure classification", async () => {
+    const buttons = Array.from({ length: 15 }, (_, index) => ({
+      "aria-label": `B${index}`,
+      "aria-haspopup": "menu",
+      "data-testid": `t${index}`,
+      class: `c${index}`,
+    }));
+    const result = evaluateNoModelButtonExpression("Pro", "select", "", buttons);
+    const evaluate = vi.fn().mockResolvedValue({ result: { value: null } });
+    evaluate.mockResolvedValueOnce({ result: { value: result } });
+    const runtime = { evaluate } as unknown as Parameters<typeof ensureModelSelection>[0];
+    const error = await ensureModelSelection(runtime, "Pro", vi.fn(), "select", {
+      buttonWaitMs: 0,
+    }).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('Composer buttons: aria-label="B0" aria-haspopup="menu" data-testid="t0" class="c0"');
+    expect(message).toContain('aria-label="B11"');
+    expect(message).not.toContain('aria-label="B12"');
+    expect(message.length).toBeLessThanOrEqual(1500);
+    expect(classifyGleanFailure(error)).toBe("model_selection_failed");
+  });
+
+  it("bounds individual attributes and the total diagnostic without reading prompt text", () => {
+    const buttons = Array.from({ length: 15 }, () => ({
+      "aria-label": "a".repeat(500),
+      "aria-haspopup": "m".repeat(500),
+      "data-testid": "t".repeat(500),
+      class: "c".repeat(500),
+    }));
+    const result = evaluateNoModelButtonExpression("Pro", "select", "", buttons) as {
+      status: string;
+      diagnostic: string;
+    };
+    expect(result.status).toBe("button-missing");
+    expect(result.diagnostic.length).toBeLessThanOrEqual(1100);
+    expect(result.diagnostic).toContain(`aria-label="${"a".repeat(32)}"`);
+    expect(result.diagnostic).toContain(`aria-haspopup="${"m".repeat(12)}"`);
+    expect(result.diagnostic).toContain(`data-testid="${"t".repeat(32)}"`);
+    expect(result.diagnostic).toContain(`class="${"c".repeat(48)}"`);
+    expect(result.diagnostic).not.toContain("Ready when you are.");
   });
 });
