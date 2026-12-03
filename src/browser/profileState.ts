@@ -267,9 +267,10 @@ export async function updateChromeOwnerLeaseState(
   try {
     // The registry identifies each lease holder when leases exist. With no
     // leases, attribute the keep-browser claim to the process publishing it.
+    // Use UTC for the cross-process owner record. Keep the existing probe for legacy tab leases.
     const controllerStartedAt =
       patch.controllerAlive && patch.leaseCount === 0
-        ? await readProcessStartTimeMs(process.pid)
+        ? await queryProcessStartTimeMs(process.pid, "UTC0")
         : null;
     await withChromeOwnerRecordLock(userDataDir, async () => {
       const existing = await readChromeOwnerRecord(userDataDir);
@@ -716,7 +717,7 @@ export async function readProcessStartTimeMs(pid: number): Promise<number | null
   return queryProcessStartTimeMs(pid);
 }
 
-async function queryProcessStartTimeMs(pid: number): Promise<number | null> {
+async function queryProcessStartTimeMs(pid: number, timezone?: "UTC0"): Promise<number | null> {
   try {
     const executable = process.platform === "win32" ? "powershell.exe" : "ps";
     const args =
@@ -733,9 +734,13 @@ async function queryProcessStartTimeMs(pid: number): Promise<number | null> {
       windowsHide: true,
       timeout: 5000,
       // Keep ps timestamps parseable regardless of the user's locale.
-      env: { ...process.env, LC_ALL: "C" },
+      env: { ...process.env, LC_ALL: "C", ...(timezone ? { TZ: timezone } : {}) },
     });
-    const startedAt = Date.parse(String(stdout ?? "").trim());
+    const output = String(stdout ?? "").trim();
+    // ps lstart omits the timezone. PowerShell already returns an ISO timestamp in UTC.
+    const startedAt = Date.parse(
+      timezone && process.platform !== "win32" ? `${output} GMT` : output,
+    );
     return Number.isFinite(startedAt) ? startedAt : null;
   } catch {
     return null;

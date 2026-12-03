@@ -63,9 +63,19 @@ test("never caches a peer identity because its PID may be reused", async () => {
 });
 
 test("attributes a keep-browser claim to the controller only when its birth is known", async () => {
+  vi.stubEnv("TZ", "America/Los_Angeles");
   query.mockRejectedValueOnce(new Error("Process probe timed out"));
   const birth = "2026-09-11T12:00:00.000Z";
-  query.mockResolvedValue({ stdout: birth });
+  query.mockImplementation(
+    async (executable: string, _args: string[], { env }: { env?: NodeJS.ProcessEnv }) => ({
+      stdout:
+        executable === "powershell.exe"
+          ? birth
+          : env?.TZ === "UTC0"
+            ? "Fri Sep 11 12:00:00 2026"
+            : "Fri Sep 11 05:00:00 2026",
+    }),
+  );
   // Import after resetModules so an earlier test cannot supply the cached process birth.
   const {
     publishChromeOwnerLeaseReleased,
@@ -95,6 +105,13 @@ test("attributes a keep-browser claim to the controller only when its birth is k
     expect(unknown).not.toHaveProperty("controller_process_started_at_ms");
 
     await publishChromeOwnerLeaseReleased(dir, undefined, true);
+    if (process.platform !== "win32") {
+      expect(query).toHaveBeenCalledWith(
+        "ps",
+        ["-p", String(process.pid), "-o", "lstart="],
+        expect.objectContaining({ env: expect.objectContaining({ TZ: "UTC0", LC_ALL: "C" }) }),
+      );
+    }
     expect(await readFileRecord()).toMatchObject({
       pid: 4242,
       birth: "browser-birth",
