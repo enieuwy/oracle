@@ -95,6 +95,8 @@ export interface ChromeOwnerRecord {
   generation: string;
   birth: string;
   controllerAlive: boolean;
+  controllerPid?: number;
+  controllerProcessStartedAtMs?: number;
   leaseCount: number;
   updatedAt: string;
 }
@@ -108,6 +110,8 @@ interface ChromeOwnerRecordFile {
   generation: string;
   birth: string;
   controller_alive: boolean;
+  controller_pid?: number;
+  controller_process_started_at_ms?: number;
   lease_count: number;
   updated_at: string;
 }
@@ -126,6 +130,8 @@ function toOwnerRecordFile(record: ChromeOwnerRecord): ChromeOwnerRecordFile {
     generation: record.generation,
     birth: record.birth,
     controller_alive: record.controllerAlive,
+    controller_pid: record.controllerPid,
+    controller_process_started_at_ms: record.controllerProcessStartedAtMs,
     lease_count: record.leaseCount,
     updated_at: record.updatedAt,
   };
@@ -171,6 +177,8 @@ function parseChromeOwnerRecordFile(payload: string): ChromeOwnerRecord | null {
     generation: parsed.generation,
     birth: parsed.birth,
     controllerAlive: parsed.controller_alive,
+    controllerPid: parsed.controller_pid,
+    controllerProcessStartedAtMs: parsed.controller_process_started_at_ms,
     leaseCount: parsed.lease_count,
     updatedAt: parsed.updated_at,
   };
@@ -249,21 +257,28 @@ export async function readChromeOwnerRecord(
   }
 }
 
-// Patches only the heartbeat fields (controllerAlive/leaseCount/updatedAt),
-// preserving the identity fields a verifier compares against. The dedicated
-// record lock is intentional: finalizers can already hold the profile lock,
-// so taking that lock here would deadlock teardown.
+// Updates the controller claim without changing the Chrome identity. The
+// dedicated record lock is intentional: finalizers can already hold the
+// profile lock, so taking that lock here would deadlock teardown.
 export async function updateChromeOwnerLeaseState(
   userDataDir: string,
   patch: { controllerAlive: boolean; leaseCount: number },
 ): Promise<void> {
   try {
+    // The registry identifies each lease holder when leases exist. With no
+    // leases, attribute the keep-browser claim to the process publishing it.
+    const controllerStartedAt =
+      patch.controllerAlive && patch.leaseCount === 0
+        ? await readProcessStartTimeMs(process.pid)
+        : null;
     await withChromeOwnerRecordLock(userDataDir, async () => {
       const existing = await readChromeOwnerRecord(userDataDir);
       if (!existing) return;
       await writeChromeOwnerRecordUnlocked(userDataDir, {
         ...existing,
         controllerAlive: patch.controllerAlive,
+        controllerPid: controllerStartedAt === null ? undefined : process.pid,
+        controllerProcessStartedAtMs: controllerStartedAt ?? undefined,
         leaseCount: patch.leaseCount,
         updatedAt: new Date().toISOString(),
       });

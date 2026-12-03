@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 const { query } = vi.hoisted(() => ({ query: vi.fn() }));
 vi.mock("node:child_process", () => ({
@@ -57,6 +60,62 @@ test("never caches a peer identity because its PID may be reused", async () => {
     Date.parse("2026-09-11T13:00:00.000Z"),
   );
   expect(query).toHaveBeenCalledTimes(2);
+});
+
+test("attributes a keep-browser claim to the controller only when its birth is known", async () => {
+  query.mockRejectedValueOnce(new Error("Process probe timed out"));
+  const birth = "2026-09-11T12:00:00.000Z";
+  query.mockResolvedValue({ stdout: birth });
+  // Import after resetModules so an earlier test cannot supply the cached process birth.
+  const {
+    publishChromeOwnerLeaseReleased,
+    readChromeOwnerRecord,
+    updateChromeOwnerLeaseState,
+    writeChromeOwnerRecord,
+  } = await import("../../src/browser/profileState.js");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oracle-owner-"));
+  const readFileRecord = async () =>
+    JSON.parse(await readFile(path.join(dir, "oracle-owner.json"), "utf8"));
+  try {
+    await writeChromeOwnerRecord(dir, {
+      pid: 4242,
+      pgid: 4242,
+      executable: "/bin/chrome",
+      profileDir: dir,
+      generation: "gen-1",
+      birth: "browser-birth",
+      controllerAlive: false,
+      leaseCount: 0,
+      updatedAt: birth,
+    });
+    await updateChromeOwnerLeaseState(dir, { controllerAlive: true, leaseCount: 0 });
+    const unknown = await readFileRecord();
+    expect(unknown).toMatchObject({ controller_alive: true, lease_count: 0 });
+    expect(unknown).not.toHaveProperty("controller_pid");
+    expect(unknown).not.toHaveProperty("controller_process_started_at_ms");
+
+    await publishChromeOwnerLeaseReleased(dir, undefined, true);
+    expect(await readFileRecord()).toMatchObject({
+      pid: 4242,
+      birth: "browser-birth",
+      controller_alive: true,
+      lease_count: 0,
+      controller_pid: process.pid,
+      controller_process_started_at_ms: Date.parse(birth),
+    });
+    expect(await readChromeOwnerRecord(dir)).toMatchObject({
+      controllerPid: process.pid,
+      controllerProcessStartedAtMs: Date.parse(birth),
+    });
+
+    await publishChromeOwnerLeaseReleased(dir);
+    const idle = await readFileRecord();
+    expect(idle).toMatchObject({ controller_alive: false, lease_count: 0 });
+    expect(idle).not.toHaveProperty("controller_pid");
+    expect(idle).not.toHaveProperty("controller_process_started_at_ms");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test.runIf(process.platform !== "win32")(
